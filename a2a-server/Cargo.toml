@@ -15,8 +15,13 @@ categories = ["web-programming", "network-programming"]
 name = "a2a_rs_server"
 path = "src/lib.rs"
 
+[features]
+default = ["native-tls"]
+native-tls = ["reqwest/native-tls"]
+rustls = ["reqwest/rustls-tls"]
+
 [dependencies]
-a2a-rs-core = { version = "1.0.26", path = "../a2a-core" }
+a2a-rs-core = { version = "1.0.26", path = "../a2a-core", default-features = false }
 anyhow.workspace = true
 axum.workspace = true
 reqwest.workspace = true
@@ -35,7 +40,7 @@ tower = { workspace = true, features = ["timeout"] }
 url = "2"
 
 [dev-dependencies]
-a2a-rs-client = { path = "../a2a-client" }
+a2a-rs-client = { path = "../a2a-client", default-features = false }
 axum = { workspace = true, features = ["macros"] }
 http-body-util = "0.1"
 hyper = "1"
