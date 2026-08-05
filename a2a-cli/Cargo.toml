@@ -14,9 +14,14 @@ publish = false
 name = "a2a-cli"
 path = "src/main.rs"
 
+[features]
+default = ["native-tls"]
+native-tls = ["reqwest/native-tls", "a2a-rs-client/native-tls"]
+rustls = ["reqwest/rustls-tls", "a2a-rs-client/rustls"]
+
 [dependencies]
-a2a-rs-client = { version = "1.0.26", path = "../a2a-client" }
-a2a-rs-core = { version = "1.0.26", path = "../a2a-core" }
+a2a-rs-client = { version = "1.0.26", path = "../a2a-client", default-features = false }
+a2a-rs-core = { version = "1.0.26", path = "../a2a-core", default-features = false }
 anyhow.workspace = true
 reqwest.workspace = true
 serde.workspace = true

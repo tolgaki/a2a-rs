@@ -15,8 +15,13 @@ categories = ["web-programming", "network-programming"]
 name = "a2a_rs_client"
 path = "src/lib.rs"
 
+[features]
+default = ["native-tls"]
+native-tls = ["reqwest/native-tls"]
+rustls = ["reqwest/rustls-tls"]
+
 [dependencies]
-a2a-rs-core = { version = "1.0.26", path = "../a2a-core" }
+a2a-rs-core = { version = "1.0.26", path = "../a2a-core", default-features = false }
 anyhow.workspace = true
 reqwest.workspace = true
 serde.workspace = true

@@ -17,6 +17,15 @@ Production-ready Rust SDK for the [A2A (Agent-to-Agent) v1.0 protocol](https://g
 | [`a2a-rs-server`](https://crates.io/crates/a2a-rs-server) | Server framework — JSON-RPC + REST transports, streaming, push notifications |
 | [`a2a-rs-client`](https://crates.io/crates/a2a-rs-client) | Client library — agent discovery, messaging, task polling, OAuth PKCE |
 
+### TLS backends
+
+`a2a-rs-client` and `a2a-rs-server` (and the sample `a2a-cli`) default to reqwest's `native-tls` backend. To use rustls instead (no OpenSSL on Linux / easier musl builds):
+
+```toml
+a2a-rs-client = { version = "1.0", default-features = false, features = ["rustls"] }
+a2a-rs-server = { version = "1.0", default-features = false, features = ["rustls"] }
+```
+
 ## Quick Start
 
 ```toml

@@ -8,7 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Nothing yet
+
+#### a2a-rs-client / a2a-rs-server / a2a-cli
+- Optional `rustls` feature for a pure-Rust TLS backend via `reqwest` (`--no-default-features --features rustls`). Default remains `native-tls` (unchanged behavior).
+
+#### a2a-rs-core
+- Stub `native-tls` / `rustls` features so workspace-wide feature selection works cleanly.
 
 ### Changed
 - Nothing yet
