@@ -140,12 +140,7 @@ use a2a_rs_core::{
 };
 use a2a_rs_server::{A2aServer, AuthContext, HandlerResult, MessageHandler};
 use async_trait::async_trait;
-use axum::{
-    extract::State as AxumState,
-    http::HeaderMap,
-    routing::post,
-    Json, Router,
-};
+use axum::{extract::State as AxumState, http::HeaderMap, routing::post, Json, Router};
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -409,7 +404,10 @@ async fn run_demo(webhook_state: WebhookReceiverState) -> anyhow::Result<()> {
     match timeout_result {
         Ok(()) => {
             let count = webhook_state.received_count.load(Ordering::SeqCst);
-            println!("[demo] Webhook delivered! Total notifications received: {}", count);
+            println!(
+                "[demo] Webhook delivered! Total notifications received: {}",
+                count
+            );
         }
         Err(_) => {
             println!("[demo] Timed out waiting for webhook delivery");

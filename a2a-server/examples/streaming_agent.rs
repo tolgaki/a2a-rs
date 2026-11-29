@@ -114,8 +114,7 @@ type EventSenderSlot = Arc<OnceLock<broadcast::Sender<StreamResponse>>>;
 
 /// Initialize the shared event sender slot.
 fn init_event_sender(slot: &EventSenderSlot, tx: broadcast::Sender<StreamResponse>) {
-    slot.set(tx)
-        .expect("event sender already initialized");
+    slot.set(tx).expect("event sender already initialized");
 }
 
 /// Get a clone of the event sender from the shared slot.
@@ -245,26 +244,24 @@ impl MessageHandler for StreamingAgent {
             for (i, chunk) in chunks.iter().enumerate() {
                 let is_last = i == chunks.len() - 1;
 
-                let _ = event_tx.send(StreamResponse::ArtifactUpdate(
-                    TaskArtifactUpdateEvent {
-                        kind: "artifact-update".to_string(),
-                        task_id: task_id_bg.clone(),
-                        context_id: context_id_bg.clone(),
-                        artifact: Artifact {
-                            artifact_id: artifact_id.clone(),
-                            name: Some("haiku".to_string()),
-                            description: Some("A haiku about Rust".to_string()),
-                            parts: vec![Part::text(*chunk)],
-                            metadata: None,
-                            extensions: vec![],
-                        },
-                        // First chunk: not appending (creates the artifact).
-                        // Subsequent chunks: append to the existing artifact.
-                        append: if i == 0 { None } else { Some(true) },
-                        last_chunk: Some(is_last),
+                let _ = event_tx.send(StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
+                    kind: "artifact-update".to_string(),
+                    task_id: task_id_bg.clone(),
+                    context_id: context_id_bg.clone(),
+                    artifact: Artifact {
+                        artifact_id: artifact_id.clone(),
+                        name: Some("haiku".to_string()),
+                        description: Some("A haiku about Rust".to_string()),
+                        parts: vec![Part::text(*chunk)],
                         metadata: None,
+                        extensions: vec![],
                     },
-                ));
+                    // First chunk: not appending (creates the artifact).
+                    // Subsequent chunks: append to the existing artifact.
+                    append: if i == 0 { None } else { Some(true) },
+                    last_chunk: Some(is_last),
+                    metadata: None,
+                }));
 
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }

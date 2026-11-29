@@ -14,7 +14,7 @@ use a2a_rs_core::{
     now_iso8601, Artifact, Message, Part, Role, SendMessageResponse, Task, TaskState, TaskStatus,
     PROTOCOL_VERSION,
 };
-use a2a_rs_server::{AuthContext, HandlerError, HandlerResult, MessageHandler, A2aServer};
+use a2a_rs_server::{A2aServer, AuthContext, HandlerError, HandlerResult, MessageHandler};
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -84,7 +84,8 @@ impl MessageHandler for TckHandler {
 
         // --- Input required ---
         if msg_id.starts_with("tck-input-required") {
-            let mut task = Self::make_task(msg_id.to_string(), ctx.clone(), TaskState::InputRequired);
+            let mut task =
+                Self::make_task(msg_id.to_string(), ctx.clone(), TaskState::InputRequired);
             task.history = Some(vec![message]);
             return Ok(SendMessageResponse::Task(task));
         }
@@ -165,9 +166,7 @@ impl MessageHandler for TckHandler {
                 artifact_id: Uuid::new_v4().to_string(),
                 name: None,
                 description: None,
-                parts: vec![Part::data(
-                    serde_json::json!({"key": "value", "count": 42}),
-                )],
+                parts: vec![Part::data(serde_json::json!({"key": "value", "count": 42}))],
                 metadata: None,
                 extensions: vec![],
             }]);
@@ -251,7 +250,7 @@ mod base64 {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     pub fn encode(input: &[u8]) -> String {
-        let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
         for chunk in input.chunks(3) {
             let b0 = chunk[0] as u32;
             let b1 = chunk.get(1).copied().unwrap_or(0) as u32;

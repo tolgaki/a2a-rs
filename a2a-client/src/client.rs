@@ -262,9 +262,9 @@ impl A2aClient {
         // Fetch agent card and pick the endpoint matching the configured transport
         let card = self.fetch_agent_card().await?;
         let endpoint = match self.config.transport {
-            Transport::JsonRpc => card.endpoint().ok_or_else(|| {
-                anyhow!("Agent card does not advertise a JSONRPC endpoint")
-            })?,
+            Transport::JsonRpc => card
+                .endpoint()
+                .ok_or_else(|| anyhow!("Agent card does not advertise a JSONRPC endpoint"))?,
             Transport::Rest => card.rest_endpoint().ok_or_else(|| {
                 anyhow!("Agent card does not advertise an HTTP+JSON (REST) endpoint")
             })?,

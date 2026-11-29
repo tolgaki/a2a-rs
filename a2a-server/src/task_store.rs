@@ -191,7 +191,7 @@ impl TaskStore {
             .collect();
 
         let total_size = filtered.len() as i32;
-        let requested_page_size = params.page_size.unwrap_or(50).max(1).min(100) as usize;
+        let requested_page_size = params.page_size.unwrap_or(50).clamp(1, 100) as usize;
 
         // Sort by status timestamp descending (newest first) per A2A spec.
         filtered.sort_by(|a, b| {

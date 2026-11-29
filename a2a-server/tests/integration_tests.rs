@@ -3,21 +3,21 @@
 //! Tests the JSON-RPC endpoints end-to-end.
 
 use a2a_rs_core::{
-    now_iso8601, AgentCard, AgentCapabilities, AgentInterface, AgentSkill, JsonRpcResponse,
+    now_iso8601, AgentCapabilities, AgentCard, AgentInterface, AgentSkill, JsonRpcResponse,
     Message, Part, Role, SendMessageResponse, SendMessageResult, Task, TaskState, TaskStatus,
     PROTOCOL_VERSION,
 };
 use a2a_rs_server::{A2aServer, AuthContext, HandlerResult, MessageHandler};
 use async_trait::async_trait;
-use std::time::Duration;
-use uuid::Uuid;
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
 use http_body_util::BodyExt;
 use serde_json::json;
+use std::time::Duration;
 use tower::ServiceExt;
+use uuid::Uuid;
 
 /// Helper to build a JSON-RPC request
 fn rpc_request(method: &str, params: serde_json::Value) -> Request<Body> {
@@ -687,7 +687,10 @@ async fn test_tck_list_tasks_absent_params() {
     let response = router.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let rpc = response_json(response).await;
-    assert!(rpc.error.is_none(), "ListTasks with absent params should succeed");
+    assert!(
+        rpc.error.is_none(),
+        "ListTasks with absent params should succeed"
+    );
     let result = rpc.result.unwrap();
     assert_eq!(result["pageSize"].as_u64().unwrap(), 0); // 0 items returned
 }
@@ -759,15 +762,16 @@ async fn test_tck_pascal_case_methods() {
     let rpc = response_json(response).await;
     assert!(rpc.error.is_none());
     let result = rpc.result.unwrap();
-    assert_eq!(result["status"]["state"].as_str().unwrap(), "TASK_STATE_CANCELED");
+    assert_eq!(
+        result["status"]["state"].as_str().unwrap(),
+        "TASK_STATE_CANCELED"
+    );
 }
 
 /// TCK: Agent card must advertise 127.0.0.1 when bound to 0.0.0.0
 #[tokio::test]
 async fn test_tck_agent_card_reachable_url() {
-    let server = A2aServer::echo()
-        .bind("0.0.0.0:0")
-        .expect("valid address");
+    let server = A2aServer::echo().bind("0.0.0.0:0").expect("valid address");
     let router = server.build_router();
 
     let request = Request::builder()
@@ -835,14 +839,20 @@ async fn test_tck_generated_context_id() {
     let req = rpc_request("SendMessage", json!({ "message": msg }));
     let rpc = response_json(router.clone().oneshot(req).await.unwrap()).await;
     let task = extract_task(rpc.result.unwrap());
-    assert!(!task.context_id.is_empty(), "should have a generated contextId");
+    assert!(
+        !task.context_id.is_empty(),
+        "should have a generated contextId"
+    );
 
     // Second task should get a different contextId
     let msg2 = test_message("ctx-2", "world");
     let req2 = rpc_request("SendMessage", json!({ "message": msg2 }));
     let rpc2 = response_json(router.oneshot(req2).await.unwrap()).await;
     let task2 = extract_task(rpc2.result.unwrap());
-    assert_ne!(task.context_id, task2.context_id, "each task should get unique contextId");
+    assert_ne!(
+        task.context_id, task2.context_id,
+        "each task should get unique contextId"
+    );
 }
 
 /// Regression: streaming handler that returns a terminal task immediately
@@ -933,13 +943,10 @@ async fn test_stream_terminal_initial_does_not_hang() {
 
     // The stream must complete (not hang). Wrap in a short timeout to
     // catch regressions quickly.
-    let response = tokio::time::timeout(
-        Duration::from_secs(5),
-        router.oneshot(request),
-    )
-    .await
-    .expect("streaming request timed out — the stream is hanging")
-    .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), router.oneshot(request))
+        .await
+        .expect("streaming request timed out — the stream is hanging")
+        .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
     let content_type = response
@@ -953,14 +960,11 @@ async fn test_stream_terminal_initial_does_not_hang() {
     );
 
     // The body must drain to EOF without hanging.
-    let bytes = tokio::time::timeout(
-        Duration::from_secs(5),
-        response.into_body().collect(),
-    )
-    .await
-    .expect("streaming body read timed out — the stream is hanging")
-    .unwrap()
-    .to_bytes();
+    let bytes = tokio::time::timeout(Duration::from_secs(5), response.into_body().collect())
+        .await
+        .expect("streaming body read timed out — the stream is hanging")
+        .unwrap()
+        .to_bytes();
 
     let body_str = String::from_utf8(bytes.to_vec()).unwrap();
     // Should contain at least one SSE data event wrapping the initial task.

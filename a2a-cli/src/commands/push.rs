@@ -7,7 +7,12 @@ use crate::output::Renderer;
 
 pub async fn run(client: &A2aClient, renderer: &Renderer, cmd: PushCommand) -> Result<()> {
     match cmd {
-        PushCommand::Add { task_id, url, config_id, token } => {
+        PushCommand::Add {
+            task_id,
+            url,
+            config_id,
+            token,
+        } => {
             let config_id = config_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let config = PushNotificationConfig {
                 id: Some(config_id.clone()),

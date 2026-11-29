@@ -162,22 +162,20 @@ impl MessageHandler for CoordinatorAgent {
             .join(" ");
 
         // Strip the "reverse " command prefix if present, otherwise forward as-is
-        let text_to_forward = input
-            .strip_prefix("reverse ")
-            .unwrap_or(&input)
-            .to_string();
+        let text_to_forward = input.strip_prefix("reverse ").unwrap_or(&input).to_string();
 
         // --- Step 1: Create an A2A client pointing at the Worker agent ---
         let client = A2aClient::new(ClientConfig {
             server_url: self.worker_url.clone(),
             ..Default::default()
         })
-        .map_err(|e| HandlerError::Internal(e))?;
+        .map_err(HandlerError::Internal)?;
 
         // --- Step 2: Fetch the Worker's agent card ---
-        let card = client.fetch_agent_card().await.map_err(|e| {
-            HandlerError::Internal(e.context("Failed to fetch worker agent card"))
-        })?;
+        let card = client
+            .fetch_agent_card()
+            .await
+            .map_err(|e| HandlerError::Internal(e.context("Failed to fetch worker agent card")))?;
         tracing::info!(
             worker_name = %card.name,
             worker_skills = card.skills.len(),
@@ -200,9 +198,7 @@ impl MessageHandler for CoordinatorAgent {
         let worker_result = client
             .send_message(forwarded_message, None, None)
             .await
-            .map_err(|e| {
-                HandlerError::Internal(e.context("Worker agent call failed"))
-            })?;
+            .map_err(|e| HandlerError::Internal(e.context("Worker agent call failed")))?;
 
         // --- Step 4: Extract the worker's reply ---
         let worker_reply = match &worker_result {

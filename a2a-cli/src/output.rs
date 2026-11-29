@@ -125,10 +125,7 @@ impl Renderer {
                 print_message_body("[message] ", m);
             }
             StreamingMessageResult::StatusUpdate(u) => {
-                println!(
-                    "[status] task={} state={:?}",
-                    u.task_id, u.status.state
-                );
+                println!("[status] task={} state={:?}", u.task_id, u.status.state);
                 if let Some(m) = &u.status.message {
                     print_message_body("  ", m);
                 }

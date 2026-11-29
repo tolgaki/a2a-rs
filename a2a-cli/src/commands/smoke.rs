@@ -70,7 +70,9 @@ async fn fetch_card(base_url: &str, http: &Client) -> Result<String> {
 }
 
 async fn send_once(client: &A2aClient) -> Result<String> {
-    let result = client.send_message(smoke_message("smoke send"), None, None).await?;
+    let result = client
+        .send_message(smoke_message("smoke send"), None, None)
+        .await?;
     match result {
         SendMessageResult::Task(t) => Ok(format!("task={} state={:?}", t.id, t.status.state)),
         SendMessageResult::Message(_) => Ok("direct message".into()),

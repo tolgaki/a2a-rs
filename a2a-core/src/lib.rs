@@ -446,13 +446,23 @@ impl Serialize for Part {
         }
 
         match self {
-            Part::Text { text, metadata, filename, media_type } => {
+            Part::Text {
+                text,
+                metadata,
+                filename,
+                media_type,
+            } => {
                 let mut map = serializer.serialize_map(None)?;
                 map.serialize_entry("text", text)?;
                 emit_common::<S>(&mut map, filename, media_type, metadata)?;
                 map.end()
             }
-            Part::File { file, metadata, filename, media_type } => {
+            Part::File {
+                file,
+                metadata,
+                filename,
+                media_type,
+            } => {
                 // v1.0 flat format: fields are top-level in the Part, not nested
                 // under "file". Field names: url, raw, filename, mediaType.
                 let mut map = serializer.serialize_map(None)?;
@@ -477,7 +487,12 @@ impl Serialize for Part {
                 }
                 map.end()
             }
-            Part::Data { data, metadata, filename, media_type } => {
+            Part::Data {
+                data,
+                metadata,
+                filename,
+                media_type,
+            } => {
                 let mut map = serializer.serialize_map(None)?;
                 map.serialize_entry("data", data)?;
                 emit_common::<S>(&mut map, filename, media_type, metadata)?;
@@ -517,7 +532,12 @@ impl<'de> Deserialize<'de> for Part {
         } else if let Some(file) = obj.get("file") {
             let file: FileContent =
                 serde_json::from_value(file.clone()).map_err(serde::de::Error::custom)?;
-            Ok(Part::File { file, metadata, filename, media_type })
+            Ok(Part::File {
+                file,
+                metadata,
+                filename,
+                media_type,
+            })
         } else if let Some(data) = obj.get("data") {
             Ok(Part::Data {
                 data: data.clone(),
@@ -539,7 +559,12 @@ impl<'de> Deserialize<'de> for Part {
                 name: filename.clone(),
                 mime_type: media_type.clone(),
             };
-            Ok(Part::File { file, metadata, filename, media_type })
+            Ok(Part::File {
+                file,
+                metadata,
+                filename,
+                media_type,
+            })
         } else if obj.contains_key("kind") {
             // v0.3 compatibility: handle kind-discriminated parts
             let kind = obj["kind"].as_str().unwrap_or("");
@@ -558,7 +583,12 @@ impl<'de> Deserialize<'de> for Part {
                     let file: FileContent =
                         serde_json::from_value(obj.get("file").cloned().unwrap_or_default())
                             .map_err(serde::de::Error::custom)?;
-                    Ok(Part::File { file, metadata, filename, media_type })
+                    Ok(Part::File {
+                        file,
+                        metadata,
+                        filename,
+                        media_type,
+                    })
                 }
                 "data" => Ok(Part::Data {
                     data: obj.get("data").cloned().unwrap_or_default(),
@@ -1381,7 +1411,9 @@ pub fn completed_task_with_text(user_message: Message, reply_text: &str) -> Task
 /// The A2A spec requires timestamps to use the `Z` suffix rather than
 /// `+00:00`.
 pub fn now_iso8601() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.fZ").to_string()
+    chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.fZ")
+        .to_string()
 }
 
 /// Validate task ID format (UUID)
@@ -1569,7 +1601,10 @@ mod tests {
         };
         assert_eq!(card.endpoint(), Some("https://example.com/v1/rpc"));
         assert_eq!(card.rest_endpoint(), Some("https://example.com/v1"));
-        assert_eq!(card.endpoint_for("http+json"), Some("https://example.com/v1"));
+        assert_eq!(
+            card.endpoint_for("http+json"),
+            Some("https://example.com/v1")
+        );
         assert_eq!(card.endpoint_for("grpc"), None);
 
         let jsonrpc_only = AgentCard {

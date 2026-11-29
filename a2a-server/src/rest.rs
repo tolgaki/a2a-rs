@@ -28,9 +28,8 @@ use serde::Deserialize;
 use tokio::sync::broadcast;
 
 use a2a_rs_core::{
-    errors, now_iso8601, ListTasksRequest, SendMessageRequest,
-    SendMessageResponse, SendMessageResult, StreamResponse, StreamingMessageResult,
-    TaskState, TaskStatusUpdateEvent,
+    errors, now_iso8601, ListTasksRequest, SendMessageRequest, SendMessageResponse,
+    SendMessageResult, StreamResponse, StreamingMessageResult, TaskState, TaskStatusUpdateEvent,
 };
 
 use crate::handler::AuthContext;
@@ -43,7 +42,11 @@ fn aip_error(status: StatusCode, message: &str) -> (StatusCode, Json<serde_json:
     aip_error_with_reason(status, message, reason_for_status(status))
 }
 
-fn aip_error_with_reason(status: StatusCode, message: &str, reason: &str) -> (StatusCode, Json<serde_json::Value>) {
+fn aip_error_with_reason(
+    status: StatusCode,
+    message: &str,
+    reason: &str,
+) -> (StatusCode, Json<serde_json::Value>) {
     (
         status,
         Json(serde_json::json!({
@@ -90,19 +93,19 @@ fn grpc_status_for(status: StatusCode) -> &'static str {
 
 fn a2a_error_to_http(code: i32) -> StatusCode {
     match code {
-        errors::TASK_NOT_FOUND => StatusCode::NOT_FOUND,                      // 404
-        errors::TASK_NOT_CANCELABLE => StatusCode::CONFLICT,                  // 409
-        errors::PUSH_NOTIFICATION_NOT_SUPPORTED => StatusCode::BAD_REQUEST,   // 400
-        errors::UNSUPPORTED_OPERATION => StatusCode::BAD_REQUEST,             // 400
+        errors::TASK_NOT_FOUND => StatusCode::NOT_FOUND, // 404
+        errors::TASK_NOT_CANCELABLE => StatusCode::CONFLICT, // 409
+        errors::PUSH_NOTIFICATION_NOT_SUPPORTED => StatusCode::BAD_REQUEST, // 400
+        errors::UNSUPPORTED_OPERATION => StatusCode::BAD_REQUEST, // 400
         errors::CONTENT_TYPE_NOT_SUPPORTED => StatusCode::UNSUPPORTED_MEDIA_TYPE, // 415
-        errors::INVALID_AGENT_RESPONSE => StatusCode::BAD_GATEWAY,           // 502
+        errors::INVALID_AGENT_RESPONSE => StatusCode::BAD_GATEWAY, // 502
         errors::EXTENDED_AGENT_CARD_NOT_CONFIGURED => StatusCode::BAD_REQUEST, // 400
-        errors::EXTENSION_SUPPORT_REQUIRED => StatusCode::BAD_REQUEST,       // 400
-        errors::VERSION_NOT_SUPPORTED => StatusCode::BAD_REQUEST,             // 400
-        errors::INVALID_PARAMS => StatusCode::BAD_REQUEST,                    // 400
-        errors::METHOD_NOT_FOUND => StatusCode::NOT_FOUND,                    // 404
-        errors::INVALID_REQUEST => StatusCode::BAD_REQUEST,                   // 400
-        errors::INTERNAL_ERROR => StatusCode::INTERNAL_SERVER_ERROR,          // 500
+        errors::EXTENSION_SUPPORT_REQUIRED => StatusCode::BAD_REQUEST, // 400
+        errors::VERSION_NOT_SUPPORTED => StatusCode::BAD_REQUEST, // 400
+        errors::INVALID_PARAMS => StatusCode::BAD_REQUEST, // 400
+        errors::METHOD_NOT_FOUND => StatusCode::NOT_FOUND, // 404
+        errors::INVALID_REQUEST => StatusCode::BAD_REQUEST, // 400
+        errors::INTERNAL_ERROR => StatusCode::INTERNAL_SERVER_ERROR, // 500
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -165,7 +168,12 @@ pub(crate) async fn try_rest_dispatch(
     if *method == Method::POST && sub == "/message:send" {
         let params: SendMessageRequest = match serde_json::from_slice(body) {
             Ok(p) => p,
-            Err(e) => return Some(aip_error(StatusCode::BAD_REQUEST, &format!("invalid request: {e}")).into_response()),
+            Err(e) => {
+                return Some(
+                    aip_error(StatusCode::BAD_REQUEST, &format!("invalid request: {e}"))
+                        .into_response(),
+                )
+            }
         };
         return Some(rest_send_message(State(state.clone()), headers.clone(), Json(params)).await);
     }
@@ -174,9 +182,16 @@ pub(crate) async fn try_rest_dispatch(
     if *method == Method::POST && sub == "/message:stream" {
         let params: SendMessageRequest = match serde_json::from_slice(body) {
             Ok(p) => p,
-            Err(e) => return Some(aip_error(StatusCode::BAD_REQUEST, &format!("invalid request: {e}")).into_response()),
+            Err(e) => {
+                return Some(
+                    aip_error(StatusCode::BAD_REQUEST, &format!("invalid request: {e}"))
+                        .into_response(),
+                )
+            }
         };
-        return Some(rest_send_streaming_message(State(state.clone()), headers.clone(), Json(params)).await);
+        return Some(
+            rest_send_streaming_message(State(state.clone()), headers.clone(), Json(params)).await,
+        );
     }
 
     // GET /tasks (list)
@@ -187,18 +202,28 @@ pub(crate) async fn try_rest_dispatch(
                 if let Some((key, val)) = pair.split_once('=') {
                     match key {
                         "contextId" => query.context_id = Some(val.to_string()),
-                        "status" => query.status = serde_json::from_value(serde_json::Value::String(val.to_string())).ok(),
+                        "status" => {
+                            query.status =
+                                serde_json::from_value(serde_json::Value::String(val.to_string()))
+                                    .ok()
+                        }
                         "pageSize" => query.page_size = val.parse().ok(),
                         "pageToken" => query.page_token = Some(val.to_string()),
                         "historyLength" => query.history_length = val.parse().ok(),
-                        "statusTimestampAfter" => query.status_timestamp_after = Some(val.to_string()),
+                        "statusTimestampAfter" => {
+                            query.status_timestamp_after = Some(val.to_string())
+                        }
                         "includeArtifacts" => query.include_artifacts = val.parse().ok(),
                         _ => {}
                     }
                 }
             }
         }
-        return Some(rest_list_tasks(State(state.clone()), Query(query)).await.into_response());
+        return Some(
+            rest_list_tasks(State(state.clone()), Query(query))
+                .await
+                .into_response(),
+        );
     }
 
     // GET /extendedAgentCard
@@ -216,10 +241,21 @@ pub(crate) async fn try_rest_dispatch(
         let config_id = after.strip_prefix('/').unwrap_or("").to_string();
 
         return Some(match (method.as_str(), config_id.is_empty()) {
-            ("POST", true) => rest_create_push_config(State(state.clone()), Path(task_id), Json(serde_json::from_slice(body).unwrap_or_default())).await,
+            ("POST", true) => {
+                rest_create_push_config(
+                    State(state.clone()),
+                    Path(task_id),
+                    Json(serde_json::from_slice(body).unwrap_or_default()),
+                )
+                .await
+            }
             ("GET", true) => rest_list_push_configs(State(state.clone()), Path(task_id)).await,
-            ("GET", false) => rest_get_push_config(State(state.clone()), Path((task_id, config_id))).await,
-            ("DELETE", false) => rest_delete_push_config(State(state.clone()), Path((task_id, config_id))).await,
+            ("GET", false) => {
+                rest_get_push_config(State(state.clone()), Path((task_id, config_id))).await
+            }
+            ("DELETE", false) => {
+                rest_delete_push_config(State(state.clone()), Path((task_id, config_id))).await
+            }
             _ => aip_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response(),
         });
     }
@@ -237,7 +273,9 @@ pub(crate) async fn try_rest_dispatch(
     if *method == Method::GET {
         if let Some(id) = tasks_rest.strip_suffix(":subscribe") {
             if !id.is_empty() && !id.contains('/') {
-                return Some(rest_subscribe_to_task(State(state.clone()), Path(id.to_string())).await);
+                return Some(
+                    rest_subscribe_to_task(State(state.clone()), Path(id.to_string())).await,
+                );
             }
         }
     }
@@ -252,7 +290,14 @@ pub(crate) async fn try_rest_dispatch(
                 }
             }
         }
-        return Some(rest_get_task(State(state.clone()), Path(tasks_rest.to_string()), Query(query)).await);
+        return Some(
+            rest_get_task(
+                State(state.clone()),
+                Path(tasks_rest.to_string()),
+                Query(query),
+            )
+            .await,
+        );
     }
 
     None
@@ -296,7 +341,8 @@ async fn rest_send_message(
     let auth = extract_auth(&state, &headers);
 
     if params.message.parts.is_empty() {
-        return aip_error(StatusCode::BAD_REQUEST, "message parts must not be empty").into_response();
+        return aip_error(StatusCode::BAD_REQUEST, "message parts must not be empty")
+            .into_response();
     }
 
     let continue_task_id = params.message.task_id.clone();
@@ -354,15 +400,14 @@ async fn rest_send_message(
                                 })
                                 .await;
                             if let Some(Ok(t)) = completed {
-                                let _ = tx.send(StreamResponse::StatusUpdate(
-                                    TaskStatusUpdateEvent {
+                                let _ =
+                                    tx.send(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                                         kind: "status-update".to_string(),
                                         task_id: t.id.clone(),
                                         context_id: ctx,
                                         status: t.status.clone(),
                                         metadata: None,
-                                    },
-                                ));
+                                    }));
                             }
                         });
                     }
@@ -402,8 +447,11 @@ async fn rest_send_streaming_message(
     let auth = extract_auth(&state, &headers);
 
     if !state.agent_card().capabilities.streaming.unwrap_or(false) {
-        return aip_error(StatusCode::BAD_REQUEST, "streaming not supported by this agent")
-            .into_response();
+        return aip_error(
+            StatusCode::BAD_REQUEST,
+            "streaming not supported by this agent",
+        )
+        .into_response();
     }
 
     let continue_task_id = params.message.task_id.clone();
@@ -568,10 +616,7 @@ async fn rest_list_tasks(
     }
 }
 
-async fn rest_cancel_task(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn rest_cancel_task(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let result = state
         .task_store()
         .update_flexible(&id, |task| {
@@ -610,10 +655,7 @@ async fn rest_cancel_task(
     }
 }
 
-async fn rest_subscribe_to_task(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn rest_subscribe_to_task(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let task = match state.task_store().get_flexible(&id).await {
         Some(t) => t,
         None => return aip_error(StatusCode::NOT_FOUND, "task not found").into_response(),
@@ -691,8 +733,8 @@ async fn rest_get_extended_agent_card(
     headers: HeaderMap,
 ) -> Response {
     let auth = extract_auth(&state, &headers);
-    let has_auth_config = !state.agent_card().security_schemes.is_empty()
-        || state.auth_extractor_ref().is_some();
+    let has_auth_config =
+        !state.agent_card().security_schemes.is_empty() || state.auth_extractor_ref().is_some();
 
     let auth = match auth {
         Some(a) => a,
@@ -713,7 +755,11 @@ async fn rest_get_extended_agent_card(
     let rpc_path = state.rpc_path().to_string();
     let base_url = state.endpoint_url().trim_end_matches(rpc_path.as_str());
 
-    match state.handler_ref().extended_agent_card(base_url, &auth).await {
+    match state
+        .handler_ref()
+        .extended_agent_card(base_url, &auth)
+        .await
+    {
         Some(card) => match serde_json::to_value(card) {
             Ok(val) => (StatusCode::OK, Json(val)).into_response(),
             Err(e) => aip_error(
@@ -737,7 +783,12 @@ async fn rest_create_push_config(
     Path(task_id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    if !state.agent_card().capabilities.push_notifications.unwrap_or(false) {
+    if !state
+        .agent_card()
+        .capabilities
+        .push_notifications
+        .unwrap_or(false)
+    {
         return aip_error(StatusCode::BAD_REQUEST, "push notifications not supported")
             .into_response();
     }
@@ -792,7 +843,12 @@ async fn rest_get_push_config(
     State(state): State<AppState>,
     Path((task_id, config_id)): Path<(String, String)>,
 ) -> Response {
-    if !state.agent_card().capabilities.push_notifications.unwrap_or(false) {
+    if !state
+        .agent_card()
+        .capabilities
+        .push_notifications
+        .unwrap_or(false)
+    {
         return aip_error(StatusCode::BAD_REQUEST, "push notifications not supported")
             .into_response();
     }
@@ -806,7 +862,9 @@ async fn rest_get_push_config(
             })),
         )
             .into_response(),
-        None => aip_error(StatusCode::NOT_FOUND, "push notification config not found").into_response(),
+        None => {
+            aip_error(StatusCode::NOT_FOUND, "push notification config not found").into_response()
+        }
     }
 }
 
@@ -814,7 +872,12 @@ async fn rest_list_push_configs(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
 ) -> Response {
-    if !state.agent_card().capabilities.push_notifications.unwrap_or(false) {
+    if !state
+        .agent_card()
+        .capabilities
+        .push_notifications
+        .unwrap_or(false)
+    {
         return aip_error(StatusCode::BAD_REQUEST, "push notifications not supported")
             .into_response();
     }
@@ -844,7 +907,12 @@ async fn rest_delete_push_config(
     State(state): State<AppState>,
     Path((task_id, config_id)): Path<(String, String)>,
 ) -> Response {
-    if !state.agent_card().capabilities.push_notifications.unwrap_or(false) {
+    if !state
+        .agent_card()
+        .capabilities
+        .push_notifications
+        .unwrap_or(false)
+    {
         return aip_error(StatusCode::BAD_REQUEST, "push notifications not supported")
             .into_response();
     }

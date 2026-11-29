@@ -237,10 +237,7 @@ impl A2aServer {
                 "/.well-known/agent-card.json",
                 get(agent_card).post(handle_rpc),
             )
-            .route(
-                "/.well-known/agent.json",
-                get(agent_card).post(handle_rpc),
-            )
+            .route("/.well-known/agent.json", get(agent_card).post(handle_rpc))
             .route(&rpc_path, post(handle_rpc));
 
         // Also accept JSON-RPC POSTs on the root path `/` for interop with
@@ -439,6 +436,7 @@ pub(crate) fn apply_history_length(task: &mut Task, history_length: Option<i32>)
 
 // ============ Version Validation ============
 
+#[allow(clippy::result_large_err)] // the error is a ready-to-send response
 fn validate_a2a_version(
     headers: &HeaderMap,
     req_id: &serde_json::Value,
@@ -564,10 +562,7 @@ async fn agent_card(State(state): State<AppState>) -> Response {
         axum::http::header::CACHE_CONTROL,
         "public, max-age=3600".parse().unwrap(),
     );
-    headers.insert(
-        axum::http::header::ETAG,
-        etag.parse().unwrap(),
-    );
+    headers.insert(axum::http::header::ETAG, etag.parse().unwrap());
     headers.insert(
         axum::http::header::LAST_MODIFIED,
         chrono::Utc::now()
@@ -909,9 +904,7 @@ async fn handle_message_send(
                     // broadcasting or spawning auto-complete, so the blocking
                     // wait loop below doesn't miss the completion event.
                     state.task_store.insert(task.clone()).await;
-                    let blocking_rx = if !return_immediately
-                        && !task.status.state.is_terminal()
-                    {
+                    let blocking_rx = if !return_immediately && !task.status.state.is_terminal() {
                         Some(state.subscribe_events())
                     } else {
                         None

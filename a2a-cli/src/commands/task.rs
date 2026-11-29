@@ -8,11 +8,18 @@ use crate::output::Renderer;
 
 pub async fn run(client: &A2aClient, renderer: &Renderer, cmd: TaskCommand) -> Result<()> {
     match cmd {
-        TaskCommand::Get { task_id, history_length } => {
+        TaskCommand::Get {
+            task_id,
+            history_length,
+        } => {
             let task = client.get_task(&task_id, history_length, None).await?;
             renderer.task(&task)
         }
-        TaskCommand::List { context_id, page_size, page_token } => {
+        TaskCommand::List {
+            context_id,
+            page_size,
+            page_token,
+        } => {
             let req = ListTasksRequest {
                 context_id,
                 page_size,
