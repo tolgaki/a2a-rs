@@ -128,6 +128,39 @@ impl CachedCard {
     }
 }
 
+/// Supplies bearer tokens for requests that are not given an explicit
+/// `session_token`.
+///
+/// The client calls [`TokenProvider::bearer`] before each such request.
+/// When the server answers `401 Unauthorized`, the client calls
+/// [`TokenProvider::invalidate`] and retries the request once with a
+/// fresh token, so a provider can cache tokens and refresh them lazily.
+///
+/// `bearer` is called from async code: it should return quickly (return a
+/// cached token, or refresh with a short timeout).
+pub trait TokenProvider: Send + Sync {
+    /// The token to send as `Authorization: Bearer <token>`.
+    fn bearer(&self) -> std::result::Result<String, String>;
+    /// Forget any cached token (called after a `401`).
+    fn invalidate(&self) {}
+}
+
+/// A [`TokenProvider`] that always returns the same token.
+#[derive(Clone)]
+pub struct StaticToken(pub String);
+
+impl std::fmt::Debug for StaticToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StaticToken(..)")
+    }
+}
+
+impl TokenProvider for StaticToken {
+    fn bearer(&self) -> std::result::Result<String, String> {
+        Ok(self.0.clone())
+    }
+}
+
 /// A2A Client for communicating with A2A-compliant agent servers
 #[derive(Clone)]
 pub struct A2aClient {
@@ -138,6 +171,10 @@ pub struct A2aClient {
     card_cache: Arc<RwLock<Option<CachedCard>>>,
     /// Cached RPC endpoint URL for fast lookups (derived from agent card)
     endpoint_cache: Arc<RwLock<Option<String>>>,
+    /// Token source used when no explicit session token is given
+    token_provider: Option<Arc<dyn TokenProvider>>,
+    /// Largest accepted response body (and SSE event), in bytes
+    max_response_bytes: Option<usize>,
 }
 
 impl std::fmt::Debug for A2aClient {
@@ -183,7 +220,100 @@ impl A2aClient {
             base_url,
             card_cache: Arc::new(RwLock::new(None)),
             endpoint_cache: Arc::new(RwLock::new(None)),
+            token_provider: None,
+            max_response_bytes: None,
         })
+    }
+
+    /// Use `provider` for the bearer token of every request that is not
+    /// given an explicit `session_token`. See [`TokenProvider`].
+    pub fn with_token_provider(mut self, provider: Arc<dyn TokenProvider>) -> Self {
+        self.token_provider = Some(provider);
+        self
+    }
+
+    /// Refuse response bodies (and single SSE events) larger than `bytes`.
+    /// Unlimited by default. Use this when talking to agents you do not
+    /// control.
+    pub fn with_max_response_bytes(mut self, bytes: usize) -> Self {
+        self.max_response_bytes = Some(bytes);
+        self
+    }
+
+    /// Fetch an agent card from an explicit URL (for example a card that
+    /// is not at `<server_url>/.well-known/agent-card.json`), and cache it
+    /// as this client's card.
+    pub async fn fetch_agent_card_from(&self, url: &str) -> Result<AgentCard> {
+        let resp = self.http.get(url).send().await?.error_for_status()?;
+        let card: AgentCard = self.read_json(resp).await?;
+        let mut cache = self.card_cache.write().await;
+        *cache = Some(CachedCard {
+            card: card.clone(),
+            fetched_at: Instant::now(),
+        });
+        Ok(card)
+    }
+
+    /// Read a response body as JSON, enforcing `max_response_bytes`.
+    async fn read_json<R: for<'de> Deserialize<'de>>(&self, resp: reqwest::Response) -> Result<R> {
+        let Some(cap) = self.max_response_bytes else {
+            return Ok(resp.json().await?);
+        };
+        if resp.content_length().is_some_and(|n| n > cap as u64) {
+            anyhow::bail!("response body exceeds {cap} bytes");
+        }
+        let mut resp = resp;
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if body.len() + chunk.len() > cap {
+                anyhow::bail!("response body exceeds {cap} bytes");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Send a request built by `build`, adding `Authorization` from the
+    /// explicit `session_token` or else the token provider. On `401` with a
+    /// provider token, invalidate it and retry once. Returns the response
+    /// after `error_for_status`.
+    async fn send_authed<F>(
+        &self,
+        session_token: Option<&str>,
+        build: F,
+    ) -> Result<reqwest::Response>
+    where
+        F: Fn() -> reqwest::RequestBuilder,
+    {
+        if let Some(token) = session_token {
+            let resp = build()
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await?;
+            return Ok(resp.error_for_status()?);
+        }
+        let Some(provider) = &self.token_provider else {
+            return Ok(build().send().await?.error_for_status()?);
+        };
+        let token = provider
+            .bearer()
+            .map_err(|e| anyhow!("token provider: {e}"))?;
+        let resp = build()
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await?;
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(resp.error_for_status()?);
+        }
+        provider.invalidate();
+        let token = provider
+            .bearer()
+            .map_err(|e| anyhow!("token provider: {e}"))?;
+        let resp = build()
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await?;
+        Ok(resp.error_for_status()?)
     }
 
     /// Create a client with default configuration for a given server URL
@@ -213,14 +343,8 @@ impl A2aClient {
 
         // Fetch fresh card
         let url = self.base_url.join(".well-known/agent-card.json")?;
-        let card: AgentCard = self
-            .http
-            .get(url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let resp = self.http.get(url).send().await?.error_for_status()?;
+        let card: AgentCard = self.read_json(resp).await?;
 
         // Update cache
         {
@@ -285,6 +409,15 @@ impl A2aClient {
         card.endpoint()
     }
 
+    /// A JSON-RPC POST to `rpc_url` with the version header (no auth).
+    fn rpc_post(&self, rpc_url: &str, request: &JsonRpcRequest) -> reqwest::RequestBuilder {
+        let mut req_builder = self.http.post(rpc_url).json(request);
+        if self.config.protocol_version == ProtocolVersion::V1_0 {
+            req_builder = req_builder.header("A2A-Version", "1.0");
+        }
+        req_builder
+    }
+
     /// Resolve the wire method name based on protocol version
     fn wire_method<'a>(&self, method: &'a str) -> &'a str {
         if self.config.protocol_version == ProtocolVersion::V0_3 {
@@ -324,16 +457,10 @@ impl A2aClient {
             id: serde_json::json!(1),
         };
 
-        let mut req_builder = self.http.post(rpc_url).json(&request);
-        if let Some(token) = session_token {
-            req_builder = req_builder.header("Authorization", format!("Bearer {token}"));
-        }
-        if self.config.protocol_version == ProtocolVersion::V1_0 {
-            req_builder = req_builder.header("A2A-Version", "1.0");
-        }
-
-        let mut resp: JsonRpcResponse =
-            req_builder.send().await?.error_for_status()?.json().await?;
+        let http_resp = self
+            .send_authed(session_token, || self.rpc_post(&rpc_url, &request))
+            .await?;
+        let mut resp: JsonRpcResponse = self.read_json(http_resp).await?;
 
         if let Some(err) = resp.error.take() {
             anyhow::bail!("Server error {}: {}", err.code, err.message);
@@ -363,17 +490,18 @@ impl A2aClient {
         let base = self.get_cached_endpoint().await?;
         let url = format!("{}{}", base.trim_end_matches('/'), path);
 
-        let mut req_builder = self.http.request(method, &url);
-        req_builder = req_builder.header("A2A-Version", "1.0");
-        if let Some(token) = session_token {
-            req_builder = req_builder.header("Authorization", format!("Bearer {token}"));
-        }
-        if let Some(body) = body {
-            req_builder = req_builder.json(&body);
-        }
-
-        let resp = req_builder.send().await?.error_for_status()?;
-        let result: R = resp.json().await?;
+        let body = body.map(|b| serde_json::to_value(b)).transpose()?;
+        let resp = self
+            .send_authed(session_token, || {
+                let mut req_builder = self.http.request(method.clone(), &url);
+                req_builder = req_builder.header("A2A-Version", "1.0");
+                if let Some(body) = &body {
+                    req_builder = req_builder.json(body);
+                }
+                req_builder
+            })
+            .await?;
+        let result: R = self.read_json(resp).await?;
         Ok(result)
     }
 
@@ -390,21 +518,22 @@ impl A2aClient {
         let base = self.get_cached_endpoint().await?;
         let url = format!("{}{}", base.trim_end_matches('/'), path);
 
-        let mut req_builder = if body.is_some() {
-            self.http.post(&url) // POST for message:stream
-        } else {
-            self.http.get(&url) // GET for tasks/{id}:subscribe
-        };
-        req_builder = req_builder.header("A2A-Version", "1.0");
-        if let Some(token) = session_token {
-            req_builder = req_builder.header("Authorization", format!("Bearer {token}"));
-        }
-        if let Some(body) = body {
-            req_builder = req_builder.json(&body);
-        }
-
-        let resp = req_builder.send().await?.error_for_status()?;
-        let stream = sse_stream_raw(resp);
+        let body = body.map(|b| serde_json::to_value(b)).transpose()?;
+        let resp = self
+            .send_authed(session_token, || {
+                let mut req_builder = if body.is_some() {
+                    self.http.post(&url) // POST for message:stream
+                } else {
+                    self.http.get(&url) // GET for tasks/{id}:subscribe
+                };
+                req_builder = req_builder.header("A2A-Version", "1.0");
+                if let Some(body) = &body {
+                    req_builder = req_builder.json(body);
+                }
+                req_builder
+            })
+            .await?;
+        let stream = sse_stream_raw(resp, self.max_response_bytes);
         Ok(Box::pin(stream))
     }
 
@@ -468,15 +597,9 @@ impl A2aClient {
             id: serde_json::json!(1),
         };
 
-        let mut req_builder = self.http.post(&rpc_url).json(&request);
-        if let Some(token) = session_token {
-            req_builder = req_builder.header("Authorization", format!("Bearer {token}"));
-        }
-        if self.config.protocol_version == ProtocolVersion::V1_0 {
-            req_builder = req_builder.header("A2A-Version", "1.0");
-        }
-
-        let resp = req_builder.send().await?.error_for_status()?;
+        let resp = self
+            .send_authed(session_token, || self.rpc_post(&rpc_url, &request))
+            .await?;
 
         // Check that we got SSE back
         let is_sse = resp
@@ -487,14 +610,19 @@ impl A2aClient {
 
         if !is_sse {
             // Got a JSON error response instead of SSE
-            let body: JsonRpcResponse = resp.json().await?;
+            let body: JsonRpcResponse = self.read_json(resp).await?;
             if let Some(err) = body.error {
                 anyhow::bail!("Server error {}: {}", err.code, err.message);
             }
             anyhow::bail!("Expected SSE stream from server");
         }
 
-        let stream = check_sse_error_stream(sse_stream(resp, self.config.protocol_version)).await?;
+        let stream = check_sse_error_stream(sse_stream(
+            resp,
+            self.config.protocol_version,
+            self.max_response_bytes,
+        ))
+        .await?;
         Ok(stream)
     }
 
@@ -656,15 +784,9 @@ impl A2aClient {
             id: serde_json::json!(1),
         };
 
-        let mut req_builder = self.http.post(&rpc_url).json(&request);
-        if let Some(token) = session_token {
-            req_builder = req_builder.header("Authorization", format!("Bearer {token}"));
-        }
-        if self.config.protocol_version == ProtocolVersion::V1_0 {
-            req_builder = req_builder.header("A2A-Version", "1.0");
-        }
-
-        let resp = req_builder.send().await?.error_for_status()?;
+        let resp = self
+            .send_authed(session_token, || self.rpc_post(&rpc_url, &request))
+            .await?;
 
         // Check that we got SSE back
         let is_sse = resp
@@ -674,7 +796,7 @@ impl A2aClient {
             .is_some_and(|ct| ct.contains("text/event-stream"));
 
         if !is_sse {
-            let body: JsonRpcResponse = resp.json().await?;
+            let body: JsonRpcResponse = self.read_json(resp).await?;
             if let Some(err) = body.error {
                 anyhow::bail!("Server error {}: {}", err.code, err.message);
             }
@@ -683,7 +805,12 @@ impl A2aClient {
 
         // Check if the first SSE event is an error (some servers return 200 + SSE
         // with an error event for non-existent tasks)
-        let stream = check_sse_error_stream(sse_stream(resp, self.config.protocol_version)).await?;
+        let stream = check_sse_error_stream(sse_stream(
+            resp,
+            self.config.protocol_version,
+            self.max_response_bytes,
+        ))
+        .await?;
         Ok(stream)
     }
 
@@ -761,15 +888,10 @@ impl A2aClient {
             params: Some(serde_json::to_value(params)?),
             id: serde_json::json!(1),
         };
-        let mut req_builder = self.http.post(rpc_url).json(&request);
-        if let Some(token) = session_token {
-            req_builder = req_builder.header("Authorization", format!("Bearer {token}"));
-        }
-        if self.config.protocol_version == ProtocolVersion::V1_0 {
-            req_builder = req_builder.header("A2A-Version", "1.0");
-        }
-        let mut resp: JsonRpcResponse =
-            req_builder.send().await?.error_for_status()?.json().await?;
+        let http_resp = self
+            .send_authed(session_token, || self.rpc_post(&rpc_url, &request))
+            .await?;
+        let mut resp: JsonRpcResponse = self.read_json(http_resp).await?;
         if let Some(err) = resp.error.take() {
             anyhow::bail!("Server error {}: {}", err.code, err.message);
         }
@@ -920,6 +1042,7 @@ pub fn generate_random_string(length: usize) -> String {
 fn sse_stream(
     resp: reqwest::Response,
     version: ProtocolVersion,
+    max_event_bytes: Option<usize>,
 ) -> impl Stream<Item = Result<StreamingMessageResult>> + Send {
     async_stream::try_stream! {
         use tokio_stream::StreamExt;
@@ -934,6 +1057,7 @@ fn sse_stream(
             let done = match bytes_stream.next().await {
                 Some(Ok(chunk)) => {
                     buffer.push_str(&String::from_utf8_lossy(&chunk));
+                    check_event_size(&buffer, &data_buf, max_event_bytes)?;
                     false
                 }
                 Some(Err(e)) => Err(e)?,
@@ -1001,6 +1125,18 @@ fn sse_stream(
     }
 }
 
+/// Fail when the event being assembled (pending lines plus accumulated
+/// `data:` fields) is larger than `max` bytes.
+fn check_event_size(buffer: &str, data_buf: &[String], max: Option<usize>) -> Result<()> {
+    if let Some(max) = max {
+        let pending = buffer.len() + data_buf.iter().map(String::len).sum::<usize>();
+        if pending > max {
+            anyhow::bail!("SSE event exceeds {max} bytes");
+        }
+    }
+    Ok(())
+}
+
 /// Check if the first SSE event is an error, and if so, return Err immediately.
 /// Otherwise, return the stream with the first event re-prepended.
 async fn check_sse_error_stream(
@@ -1045,6 +1181,7 @@ async fn check_sse_error_stream(
 /// Used for REST transport where SSE data is the result directly.
 fn sse_stream_raw(
     resp: reqwest::Response,
+    max_event_bytes: Option<usize>,
 ) -> impl Stream<Item = Result<StreamingMessageResult>> + Send {
     async_stream::try_stream! {
         use tokio_stream::StreamExt;
@@ -1057,6 +1194,7 @@ fn sse_stream_raw(
             let done = match bytes_stream.next().await {
                 Some(Ok(chunk)) => {
                     buffer.push_str(&String::from_utf8_lossy(&chunk));
+                    check_event_size(&buffer, &data_buf, max_event_bytes)?;
                     false
                 }
                 Some(Err(e)) => Err(e)?,

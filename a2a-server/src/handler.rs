@@ -3,9 +3,14 @@
 //! This module defines the core abstraction for implementing A2A agent backends.
 //! Implement the `MessageHandler` trait to create your own agent backend.
 
-use a2a_rs_core::{AgentCard, Message, SendMessageResponse, Task};
+use a2a_rs_core::{
+    AgentCard, Message, SendMessageConfiguration, SendMessageResponse, StreamResponse, Task,
+};
 use async_trait::async_trait;
 use std::sync::Arc;
+use tokio::sync::broadcast;
+
+use crate::task_store::TaskStore;
 
 /// Result type for handler operations
 pub type HandlerResult<T> = Result<T, HandlerError>;
@@ -77,6 +82,103 @@ pub struct AuthContext {
     pub metadata: Option<serde_json::Value>,
 }
 
+/// Why an [`crate::A2aServer::auth_validator`] refused a request.
+///
+/// The server answers with `status` (normally `401 Unauthorized`) and a JSON
+/// body `{"error": {"code": <status>, "message": <message>}}`. A
+/// `www_authenticate` value is sent as the `WWW-Authenticate` header.
+#[derive(Clone, Debug)]
+pub struct AuthRejection {
+    /// HTTP status to answer with.
+    pub status: axum::http::StatusCode,
+    /// Human-readable reason (do not include secrets).
+    pub message: String,
+    /// Optional `WWW-Authenticate` header value, e.g. `Bearer`.
+    pub www_authenticate: Option<String>,
+}
+
+impl AuthRejection {
+    /// `401 Unauthorized` with `WWW-Authenticate: Bearer`.
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self {
+            status: axum::http::StatusCode::UNAUTHORIZED,
+            message: message.into(),
+            www_authenticate: Some("Bearer".to_string()),
+        }
+    }
+
+    /// Any other status (for example `429 Too Many Requests`).
+    pub fn with_status(status: axum::http::StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            www_authenticate: None,
+        }
+    }
+}
+
+/// What the server knows about a SendMessage / SendStreamingMessage request
+/// beyond the message itself. Passed to
+/// [`MessageHandler::handle_message_with_context`].
+///
+/// The server subscribes to its event channel *before* calling the
+/// handler, so events a handler sends through [`RequestContext::events`]
+/// right away (even before it returns) reach a streaming client in order.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct RequestContext {
+    /// `true` for SendStreamingMessage (the client is waiting for events).
+    pub streaming: bool,
+    /// The request's `configuration`, if any.
+    pub configuration: Option<SendMessageConfiguration>,
+    /// The request's `metadata`, if any.
+    pub metadata: Option<serde_json::Value>,
+    events: broadcast::Sender<StreamResponse>,
+    task_store: TaskStore,
+    owner: Option<String>,
+}
+
+impl RequestContext {
+    pub(crate) fn new(
+        streaming: bool,
+        configuration: Option<SendMessageConfiguration>,
+        metadata: Option<serde_json::Value>,
+        events: broadcast::Sender<StreamResponse>,
+        task_store: TaskStore,
+        owner: Option<String>,
+    ) -> Self {
+        Self {
+            streaming,
+            configuration,
+            metadata,
+            events,
+            task_store,
+            owner,
+        }
+    }
+
+    /// The server's event channel: send task, status and artifact events
+    /// here (streaming clients, subscribers and webhooks receive them).
+    pub fn events(&self) -> broadcast::Sender<StreamResponse> {
+        self.events.clone()
+    }
+
+    /// The server's task store.
+    pub fn task_store(&self) -> TaskStore {
+        self.task_store.clone()
+    }
+
+    /// Store `task` as owned by the authenticated caller of this request
+    /// (if any), replacing an earlier copy. Use this for updates a handler
+    /// makes after it has returned, so ownership is never lost.
+    pub async fn store_task(&self, task: Task) {
+        if let Some(owner) = &self.owner {
+            self.task_store.set_owner(&task.id, owner).await;
+        }
+        self.task_store.insert(task).await;
+    }
+}
+
 /// Trait for implementing A2A message handlers
 ///
 /// Returns `SendMessageResponse` which can be either a Task or a direct Message.
@@ -89,12 +191,46 @@ pub trait MessageHandler: Send + Sync {
         auth: Option<AuthContext>,
     ) -> HandlerResult<SendMessageResponse>;
 
+    /// Like [`MessageHandler::handle_message`], with the rest of the
+    /// request. The server calls this method; the default forwards to
+    /// `handle_message`, so existing handlers keep working.
+    async fn handle_message_with_context(
+        &self,
+        message: Message,
+        auth: Option<AuthContext>,
+        context: RequestContext,
+    ) -> HandlerResult<SendMessageResponse> {
+        let _ = context;
+        self.handle_message(message, auth).await
+    }
+
     /// Return the agent card for this handler
     fn agent_card(&self, base_url: &str) -> AgentCard;
 
     /// Optional: Handle task cancellation
     async fn cancel_task(&self, _task_id: &str) -> HandlerResult<()> {
         Ok(())
+    }
+
+    /// Optional: tasks the handler keeps itself (for example in a
+    /// database, so they survive restarts). The server asks the handler
+    /// first for GetTask, CancelTask, SubscribeToTask, push configs and
+    /// follow-up messages; `Some` is authoritative, `None` falls back to
+    /// the server's task store. The handler must only return tasks that
+    /// `auth` may see.
+    async fn load_task(&self, _task_id: &str, _auth: Option<&AuthContext>) -> Option<Task> {
+        None
+    }
+
+    /// Optional: cancel a task returned by [`MessageHandler::load_task`]
+    /// (or stored by the server) on behalf of `auth`. Defaults to
+    /// [`MessageHandler::cancel_task`].
+    async fn cancel_task_as(
+        &self,
+        task_id: &str,
+        _auth: Option<&AuthContext>,
+    ) -> HandlerResult<()> {
+        self.cancel_task(task_id).await
     }
 
     /// Optional: Check if handler supports streaming

@@ -18,6 +18,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.1.0] - 2026-11-29
+
+Features for embedding the server and client in a larger application.
+Everything is additive: existing handlers, builders and clients compile
+and behave as before.
+
+### Added
+
+#### a2a-rs-server
+- `A2aServer::auth_validator(F)` — an async authentication check that can
+  refuse a request. `Err(AuthRejection)` answers with its status (normally
+  `401` with `WWW-Authenticate: Bearer`, or e.g. `429`) before the request
+  is parsed, on JSON-RPC, REST and the POST fallback paths. The agent card
+  and `/health` stay public. Takes precedence over `auth_extractor`.
+- **Per-user task isolation.** Tasks are owned by the `AuthContext::user_id`
+  that created them. GetTask, ListTasks, CancelTask, SubscribeToTask, push
+  notification configs and follow-up messages (`message.taskId`) only see
+  the caller's own tasks; another user's task reads as "task not found".
+  Tasks created without authentication have no owner and stay visible to
+  everyone, as before. New `TaskStore` methods: `set_owner`, `owner`,
+  `is_visible_to`, `get_for`, `list_filtered_for`, `insert_unless_terminal`.
+- `MessageHandler::handle_message_with_context(message, auth, RequestContext)`
+  — the server now calls this; the default forwards to `handle_message`.
+  `RequestContext` says whether the request streams and carries its
+  `configuration` and `metadata`, the event channel and the task store
+  (`store_task` keeps the caller as owner).
+- `MessageHandler::load_task` / `cancel_task_as` — optional, for handlers
+  that keep tasks themselves (for example in a database, across restarts).
+  `load_task` is asked first and is authoritative; `cancel_task_as` gets
+  the caller's `AuthContext`.
+- `A2aServer::request_timeout(Duration)` — the per-request timeout was a
+  fixed 30 s, too short for a blocking SendMessage to a slow agent.
+- `A2aServer::public_url(&str)` — the external base URL, used for the
+  card's default interface URLs and passed to `agent_card`. With it, one
+  application can nest several agents (`Router::nest("/agents/<name>", …)`),
+  each with a correct card.
+- Cargo features `native-tls` (default, unchanged behaviour) and
+  `rustls-tls` (no OpenSSL; for cross-builds). Use
+  `default-features = false, features = ["rustls-tls"]`.
+
+#### a2a-rs-client
+- `TokenProvider` trait and `A2aClient::with_token_provider` — supplies the
+  bearer token for every request not given an explicit `session_token`; on
+  `401` the client calls `invalidate()` and retries once with a fresh
+  token. `StaticToken` is a fixed-token provider.
+- `A2aClient::with_max_response_bytes(n)` — refuses response bodies and
+  single SSE events larger than `n` bytes (for agents you do not control).
+- `A2aClient::fetch_agent_card_from(url)` — fetch a card from an explicit
+  URL.
+- Cargo features `native-tls` (default) and `rustls-tls`, as for the server.
+
+### Fixed
+
+#### a2a-rs-server
+- Events a handler sent while handling SendStreamingMessage (before it
+  returned its first task) were lost: the server subscribed to its event
+  channel only after the handler returned. It now subscribes first, for
+  streaming and for blocking SendMessage, and SubscribeToTask subscribes
+  before taking its snapshot.
+- SendStreamingMessage sent the first task twice: once as the stream's
+  opening event and again when its own broadcast of that snapshot came
+  back through the event channel. Found by interop testing with the
+  Python SDK.
+- The server's copy of a handler's first (working) answer no longer
+  overwrites a terminal copy the handler already stored.
+- Push notification config get/list/delete now check that the task exists
+  and belongs to the caller.
+
+---
+
 ## [1.0.26] - 2026-04-18
 
 ### Added

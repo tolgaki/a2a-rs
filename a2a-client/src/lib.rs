@@ -36,7 +36,9 @@
 mod client;
 
 // Re-export the main client types
-pub use client::{A2aClient, ClientConfig, OAuthConfig, ProtocolVersion, Transport};
+pub use client::{
+    A2aClient, ClientConfig, OAuthConfig, ProtocolVersion, StaticToken, TokenProvider, Transport,
+};
 
 // Re-export utility functions for advanced usage
 pub use client::{generate_code_challenge, generate_code_verifier, generate_random_string};

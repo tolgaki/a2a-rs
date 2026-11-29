@@ -36,7 +36,9 @@ use futures::future::FutureExt;
 use tokio::sync::broadcast;
 use tracing::info;
 
-use crate::handler::{AuthContext, BoxedHandler, EchoHandler, HandlerError};
+use crate::handler::{
+    AuthContext, AuthRejection, BoxedHandler, EchoHandler, HandlerError, RequestContext,
+};
 use crate::task_store::TaskStore;
 use crate::webhook_delivery::WebhookDelivery;
 use crate::webhook_store::WebhookStore;
@@ -63,6 +65,20 @@ impl Default for ServerConfig {
 
 pub type AuthExtractor = Arc<dyn Fn(&HeaderMap) -> Option<AuthContext> + Send + Sync>;
 
+/// An async authentication check that can refuse a request (see
+/// [`A2aServer::auth_validator`]).
+pub type AuthValidator = Arc<
+    dyn Fn(
+            HeaderMap,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<AuthContext, AuthRejection>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+/// Default per-request timeout (see [`A2aServer::request_timeout`]).
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
 pub struct A2aServer {
@@ -71,8 +87,11 @@ pub struct A2aServer {
     task_store: TaskStore,
     webhook_store: WebhookStore,
     auth_extractor: Option<AuthExtractor>,
+    auth_validator: Option<AuthValidator>,
     additional_routes: Option<Router<AppState>>,
     event_tx: broadcast::Sender<StreamResponse>,
+    request_timeout: Duration,
+    public_url: Option<String>,
 }
 
 impl A2aServer {
@@ -84,8 +103,11 @@ impl A2aServer {
             task_store: TaskStore::new(),
             webhook_store: WebhookStore::new(),
             auth_extractor: None,
+            auth_validator: None,
             additional_routes: None,
             event_tx,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            public_url: None,
         }
     }
 
@@ -144,6 +166,42 @@ impl A2aServer {
         self
     }
 
+    /// Authenticate every JSON-RPC and REST request with an async check
+    /// that may refuse it. `Ok(ctx)` passes `ctx` to the handler; `Err`
+    /// answers with the rejection's status (normally `401`) before the
+    /// request is parsed. The agent card and `/health` stay public.
+    ///
+    /// When set, tasks are owned by `ctx.user_id`: GetTask, ListTasks,
+    /// CancelTask, SubscribeToTask, push configs and follow-up messages
+    /// only see the caller's own tasks. Takes precedence over
+    /// [`A2aServer::auth_extractor`].
+    pub fn auth_validator<F, Fut>(mut self, validator: F) -> Self
+    where
+        F: Fn(HeaderMap) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<AuthContext, AuthRejection>> + Send + 'static,
+    {
+        self.auth_validator = Some(Arc::new(move |headers| Box::pin(validator(headers))));
+        self
+    }
+
+    /// Time limit for producing a response (default 30 s). A blocking
+    /// SendMessage that waits for an agent needs more. Streams are not
+    /// limited once they have started.
+    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// The externally visible base URL of this server, e.g.
+    /// `https://example.com/agents/support` when the router is nested under
+    /// `/agents/support` behind a proxy. It is passed to
+    /// [`crate::MessageHandler::agent_card`] and used for interface URLs the
+    /// handler leaves empty. Defaults to `http://<bind address>`.
+    pub fn public_url(mut self, url: &str) -> Self {
+        self.public_url = Some(url.trim_end_matches('/').to_string());
+        self
+    }
+
     pub fn additional_routes(mut self, routes: Router<AppState>) -> Self {
         self.additional_routes = Some(routes);
         self
@@ -169,7 +227,10 @@ impl A2aServer {
         } else {
             bind.to_string()
         };
-        let base_url = format!("http://{}", base_host);
+        let base_url = self
+            .public_url
+            .clone()
+            .unwrap_or_else(|| format!("http://{}", base_host));
         let rpc_path = self.config.rpc_path.clone();
         let full_rpc_url = format!("{}{}", base_url, rpc_path);
 
@@ -223,6 +284,7 @@ impl A2aServer {
             webhook_store: self.webhook_store,
             card,
             auth_extractor: self.auth_extractor,
+            auth_validator: self.auth_validator,
             event_tx: self.event_tx,
             rpc_path: rpc_path.clone(),
             rest_prefix: rest_prefix.clone(),
@@ -255,7 +317,7 @@ impl A2aServer {
         let timed_routes = timed_routes.layer(
             ServiceBuilder::new()
                 .layer(HandleErrorLayer::new(handle_timeout_error))
-                .timeout(Duration::from_secs(30)),
+                .timeout(self.request_timeout),
         );
 
         let mut router = timed_routes;
@@ -347,6 +409,7 @@ pub struct AppState {
     webhook_store: WebhookStore,
     card: Arc<AgentCard>,
     auth_extractor: Option<AuthExtractor>,
+    auth_validator: Option<AuthValidator>,
     event_tx: broadcast::Sender<StreamResponse>,
     rpc_path: String,
     rest_prefix: Option<String>,
@@ -378,9 +441,120 @@ impl AppState {
         self.handler.as_ref()
     }
 
-    /// Reference to the auth extractor (used by REST module).
-    pub(crate) fn auth_extractor_ref(&self) -> Option<&AuthExtractor> {
-        self.auth_extractor.as_ref()
+    /// Is any authentication configured?
+    pub(crate) fn has_auth(&self) -> bool {
+        self.auth_extractor.is_some() || self.auth_validator.is_some()
+    }
+
+    /// Authenticate a request: the validator when configured (which may
+    /// refuse it), else the extractor.
+    pub(crate) async fn authenticate(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<AuthContext>, Response> {
+        if let Some(validator) = &self.auth_validator {
+            return match validator(headers.clone()).await {
+                Ok(ctx) => Ok(Some(ctx)),
+                Err(rejection) => Err(rejection_response(&rejection)),
+            };
+        }
+        Ok(self
+            .auth_extractor
+            .as_ref()
+            .and_then(|extractor| extractor(headers)))
+    }
+
+    /// A task `auth` may see: the handler's own ([`crate::MessageHandler::load_task`])
+    /// first, else the store's, filtered by owner.
+    pub(crate) async fn find_task(&self, id: &str, auth: Option<&AuthContext>) -> Option<Task> {
+        if let Some(task) = self.handler.load_task(id, auth).await {
+            return Some(task);
+        }
+        self.task_store
+            .get_for(id, auth.map(|a| a.user_id.as_str()))
+            .await
+    }
+
+    /// Store a task the handler returned, owned by `auth`, without
+    /// overwriting a copy the handler already finished.
+    pub(crate) async fn record_task(&self, task: &Task, auth: Option<&AuthContext>) {
+        if let Some(a) = auth {
+            self.task_store.set_owner(&task.id, &a.user_id).await;
+        }
+        self.task_store.insert_unless_terminal(task.clone()).await;
+    }
+
+    /// The handler's view of a SendMessage request.
+    pub(crate) fn request_context(
+        &self,
+        streaming: bool,
+        params: &SendMessageRequest,
+        auth: Option<&AuthContext>,
+    ) -> RequestContext {
+        RequestContext::new(
+            streaming,
+            params.configuration.clone(),
+            params.metadata.clone(),
+            self.event_tx.clone(),
+            self.task_store.clone(),
+            auth.map(|a| a.user_id.clone()),
+        )
+    }
+
+    /// Cancel a task `auth` may see. `Err` is a JSON-RPC error code.
+    pub(crate) async fn cancel_for(
+        &self,
+        id: &str,
+        auth: Option<&AuthContext>,
+    ) -> Result<Task, i32> {
+        let task = if let Some(task) = self.handler.load_task(id, auth).await {
+            if task.status.state.is_terminal() {
+                return Err(errors::TASK_NOT_CANCELABLE);
+            }
+            if let Err(e) = self.handler.cancel_task_as(&task.id, auth).await {
+                tracing::warn!("Handler cancel_task failed: {}", e);
+                return Err(errors::TASK_NOT_CANCELABLE);
+            }
+            let mut task = self.handler.load_task(&task.id, auth).await.unwrap_or(task);
+            if !task.status.state.is_terminal() {
+                task.status.state = TaskState::Canceled;
+                task.status.timestamp = Some(now_iso8601());
+            }
+            task
+        } else {
+            let user = auth.map(|a| a.user_id.as_str());
+            let Some(found) = self.task_store.get_for(id, user).await else {
+                return Err(errors::TASK_NOT_FOUND);
+            };
+            let result = self
+                .task_store
+                .update_flexible(&found.id, |task| {
+                    if task.status.state.is_terminal() {
+                        return Err(errors::TASK_NOT_CANCELABLE);
+                    }
+                    task.status.state = TaskState::Canceled;
+                    task.status.timestamp = Some(now_iso8601());
+                    Ok(())
+                })
+                .await;
+            let task = match result {
+                Some(Ok(task)) => task,
+                Some(Err(code)) => return Err(code),
+                None => return Err(errors::TASK_NOT_FOUND),
+            };
+            if let Err(e) = self.handler.cancel_task_as(&task.id, auth).await {
+                tracing::warn!("Handler cancel_task failed: {}", e);
+            }
+            task
+        };
+        self.broadcast_event(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+            kind: "status-update".to_string(),
+            task_id: task.id.clone(),
+            context_id: task.context_id.clone(),
+            status: task.status.clone(),
+            metadata: None,
+        }));
+        Ok(task)
     }
 
     /// Reference to the webhook store (used by REST module).
@@ -524,6 +698,26 @@ pub fn rpc_success(
 
 // ============ Route Handlers ============
 
+/// The HTTP answer for a refused request.
+pub(crate) fn rejection_response(rejection: &AuthRejection) -> Response {
+    let body = serde_json::json!({
+        "error": {
+            "code": rejection.status.as_u16(),
+            "message": rejection.message,
+        }
+    });
+    let mut resp = (rejection.status, Json(body)).into_response();
+    if let Some(value) = rejection
+        .www_authenticate
+        .as_deref()
+        .and_then(|v| axum::http::HeaderValue::from_str(v).ok())
+    {
+        resp.headers_mut()
+            .insert(axum::http::header::WWW_AUTHENTICATE, value);
+    }
+    resp
+}
+
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status": "ok", "protocol": PROTOCOL_VERSION}))
 }
@@ -584,11 +778,23 @@ async fn handle_rpc_fallback(
     uri: axum::http::Uri,
     body: axum::body::Bytes,
 ) -> Response {
+    let under_rest = state
+        .rest_prefix()
+        .is_some_and(|prefix| uri.path().starts_with(prefix));
+    if method != Method::POST && !under_rest {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let auth = match state.authenticate(&headers).await {
+        Ok(auth) => auth,
+        Err(resp) => return resp,
+    };
+
     // Try REST dispatch first
     if let Some(prefix) = state.rest_prefix() {
         let prefix = prefix.to_string();
         if let Some(resp) =
-            crate::rest::try_rest_dispatch(&state, &method, &headers, &uri, &body, &prefix).await
+            crate::rest::try_rest_dispatch(&state, &method, &uri, &body, &prefix, auth.clone())
+                .await
         {
             return resp;
         }
@@ -596,7 +802,7 @@ async fn handle_rpc_fallback(
 
     // Fall through to JSON-RPC for POST requests
     if method == Method::POST {
-        handle_rpc(State(state), headers, body).await
+        handle_rpc_authenticated(state, headers, body, auth).await
     } else {
         StatusCode::NOT_FOUND.into_response()
     }
@@ -609,6 +815,19 @@ async fn handle_rpc(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
+) -> Response {
+    let auth = match state.authenticate(&headers).await {
+        Ok(auth) => auth,
+        Err(resp) => return resp,
+    };
+    handle_rpc_authenticated(state, headers, body, auth).await
+}
+
+async fn handle_rpc_authenticated(
+    state: AppState,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    auth_context: Option<AuthContext>,
 ) -> Response {
     // Check Content-Type header — must be application/json (or absent).
     if let Some(ct) = headers.get(axum::http::header::CONTENT_TYPE) {
@@ -737,11 +956,6 @@ async fn handle_rpc(
         return err_response.into_response();
     }
 
-    let auth_context = state
-        .auth_extractor
-        .as_ref()
-        .and_then(|extractor| extractor(&headers));
-
     match req.method.as_str() {
         // Accept both v1.0 PascalCase and v0.3 kebab-case method names
         "SendMessage" | "message/send" => handle_message_send(state, req, auth_context)
@@ -752,23 +966,39 @@ async fn handle_rpc(
                 .await
                 .into_response()
         }
-        "GetTask" | "tasks/get" => handle_tasks_get(state, req).await.into_response(),
-        "ListTasks" | "tasks/list" => handle_tasks_list(state, req).await.into_response(),
-        "CancelTask" | "tasks/cancel" => handle_tasks_cancel(state, req).await.into_response(),
+        "GetTask" | "tasks/get" => handle_tasks_get(state, req, auth_context)
+            .await
+            .into_response(),
+        "ListTasks" | "tasks/list" => handle_tasks_list(state, req, auth_context)
+            .await
+            .into_response(),
+        "CancelTask" | "tasks/cancel" => handle_tasks_cancel(state, req, auth_context)
+            .await
+            .into_response(),
         "SubscribeToTask" | "tasks/resubscribe" => {
-            handle_tasks_resubscribe(state, req).await.into_response()
+            handle_tasks_resubscribe(state, req, auth_context)
+                .await
+                .into_response()
         }
         "CreateTaskPushNotificationConfig" | "tasks/pushNotificationConfig/create" => {
-            handle_push_config_create(state, req).await.into_response()
+            handle_push_config_create(state, req, auth_context)
+                .await
+                .into_response()
         }
         "GetTaskPushNotificationConfig" | "tasks/pushNotificationConfig/get" => {
-            handle_push_config_get(state, req).await.into_response()
+            handle_push_config_get(state, req, auth_context)
+                .await
+                .into_response()
         }
         "ListTaskPushNotificationConfigs" | "tasks/pushNotificationConfig/list" => {
-            handle_push_config_list(state, req).await.into_response()
+            handle_push_config_list(state, req, auth_context)
+                .await
+                .into_response()
         }
         "DeleteTaskPushNotificationConfig" | "tasks/pushNotificationConfig/delete" => {
-            handle_push_config_delete(state, req).await.into_response()
+            handle_push_config_delete(state, req, auth_context)
+                .await
+                .into_response()
         }
         "GetExtendedAgentCard" | "agentCard/getExtended" => {
             handle_get_extended_agent_card(state, req, auth_context)
@@ -854,7 +1084,7 @@ async fn handle_message_send(
 
     // Validate taskId references (CORE-MULTI-004 & CORE-SEND-002).
     if let Some(ref tid) = continue_task_id {
-        match state.task_store.get_flexible(tid).await {
+        match state.find_task(tid, auth_context.as_ref()).await {
             Some(task) if task.status.state.is_terminal() => {
                 // CORE-SEND-002: reject messages to terminal tasks.
                 return (
@@ -883,9 +1113,14 @@ async fn handle_message_send(
         }
     }
 
+    // Subscribe BEFORE calling the handler, so the blocking wait below
+    // sees events the handler (or auto-complete) sends at any time.
+    let early_rx = (!return_immediately).then(|| state.subscribe_events());
+    let ctx = state.request_context(false, &params, auth_context.as_ref());
+    let owner = auth_context.clone();
     match state
         .handler
-        .handle_message(params.message, auth_context)
+        .handle_message_with_context(params.message, auth_context, ctx)
         .await
     {
         Ok(response) => {
@@ -895,19 +1130,18 @@ async fn handle_message_send(
                     // task, override the handler's task id so the same task
                     // is updated instead of creating a new one.
                     if let Some(ref tid) = continue_task_id {
-                        if state.task_store.get_flexible(tid).await.is_some() {
-                            task.id = tid.clone();
+                        if let Some(existing) = state.find_task(tid, owner.as_ref()).await {
+                            task.id = existing.id;
                         }
                     }
 
-                    // Store the task, then subscribe to events BEFORE
-                    // broadcasting or spawning auto-complete, so the blocking
-                    // wait loop below doesn't miss the completion event.
-                    state.task_store.insert(task.clone()).await;
-                    let blocking_rx = if !return_immediately && !task.status.state.is_terminal() {
-                        Some(state.subscribe_events())
-                    } else {
+                    // Store the task before broadcasting or spawning
+                    // auto-complete.
+                    state.record_task(&task, owner.as_ref()).await;
+                    let blocking_rx = if task.status.state.is_terminal() {
                         None
+                    } else {
+                        early_rx
                     };
                     state.broadcast_event(StreamResponse::Task(task.clone()));
 
@@ -1080,9 +1314,14 @@ async fn handle_message_stream(
 
     let continue_task_id = params.message.task_id.clone();
 
+    // Subscribe BEFORE calling the handler, so events it sends while (or
+    // right after) handling the message are not lost.
+    let mut rx = state.subscribe_events();
+    let ctx = state.request_context(true, &params, auth_context.as_ref());
+    let owner = auth_context.clone();
     let response = match state
         .handler
-        .handle_message(params.message, auth_context)
+        .handle_message_with_context(params.message, auth_context, ctx)
         .await
     {
         Ok(r) => r,
@@ -1113,18 +1352,13 @@ async fn handle_message_stream(
 
     // Continue-task: reuse the referenced task id if it exists.
     if let Some(ref tid) = continue_task_id {
-        if state.task_store.get_flexible(tid).await.is_some() {
-            task.id = tid.clone();
+        if let Some(existing) = state.find_task(tid, owner.as_ref()).await {
+            task.id = existing.id;
         }
     }
 
     let task_id = task.id.clone();
-    state.task_store.insert(task.clone()).await;
-
-    // Subscribe BEFORE broadcasting so we don't miss events the handler
-    // emits as part of this request. (Broadcast channel receivers only
-    // receive events sent after their creation.)
-    let mut rx = state.subscribe_events();
+    state.record_task(&task, owner.as_ref()).await;
     state.broadcast_event(StreamResponse::Task(task.clone()));
 
     let task_store = state.task_store.clone();
@@ -1137,6 +1371,9 @@ async fn handle_message_stream(
 
     let stream = async_stream::stream! {
         let initial_is_terminal = task.status.state.is_terminal();
+        // The server broadcasts this same snapshot to other subscribers
+        // right after storing it; skip that echo here, it was just sent.
+        let mut echo = Some(task.clone());
 
         // Yield initial task via StreamingMessageResult for proper tagging
         if let Ok(val) = serde_json::to_value(StreamingMessageResult::Task(task)) {
@@ -1153,6 +1390,10 @@ async fn handle_message_stream(
             match rx.recv().await {
                 Ok(event) => {
                     let matches = match &event {
+                        StreamResponse::Task(t) if echo.as_ref() == Some(t) => {
+                            echo = None;
+                            false
+                        }
                         StreamResponse::Task(t) => t.id == target_task_id,
                         StreamResponse::StatusUpdate(e) => e.task_id == target_task_id,
                         StreamResponse::ArtifactUpdate(e) => e.task_id == target_task_id,
@@ -1202,11 +1443,12 @@ async fn handle_message_stream(
 async fn handle_tasks_get(
     state: AppState,
     req: JsonRpcRequest,
+    auth: Option<AuthContext>,
 ) -> (StatusCode, Json<JsonRpcResponse>) {
     let params: Result<GetTaskRequest, _> = serde_json::from_value(req.params.unwrap_or_default());
 
     match params {
-        Ok(p) => match state.task_store.get_flexible(&p.id).await {
+        Ok(p) => match state.find_task(&p.id, auth.as_ref()).await {
             Some(mut task) => {
                 apply_history_length(&mut task, p.history_length);
 
@@ -1248,66 +1490,39 @@ async fn handle_tasks_get(
 async fn handle_tasks_cancel(
     state: AppState,
     req: JsonRpcRequest,
+    auth: Option<AuthContext>,
 ) -> (StatusCode, Json<JsonRpcResponse>) {
     let params: Result<CancelTaskRequest, _> =
         serde_json::from_value(req.params.unwrap_or_default());
 
     match params {
-        Ok(p) => {
-            let result = state
-                .task_store
-                .update_flexible(&p.id, |task| {
-                    if task.status.state.is_terminal() {
-                        return Err(errors::TASK_NOT_CANCELABLE);
-                    }
-                    task.status.state = TaskState::Canceled;
-                    task.status.timestamp = Some(now_iso8601());
-                    Ok(())
-                })
-                .await;
-
-            match result {
-                Some(Ok(task)) => {
-                    if let Err(e) = state.handler.cancel_task(&task.id).await {
-                        tracing::warn!("Handler cancel_task failed: {}", e);
-                    }
-
-                    state.broadcast_event(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                        kind: "status-update".to_string(),
-                        task_id: task.id.clone(),
-                        context_id: task.context_id.clone(),
-                        status: task.status.clone(),
-                        metadata: None,
-                    }));
-
-                    match serde_json::to_value(task) {
-                        Ok(val) => (StatusCode::OK, Json(success(req.id, val))),
-                        Err(e) => (
-                            StatusCode::OK,
-                            Json(error(
-                                req.id,
-                                errors::INTERNAL_ERROR,
-                                "serialization failed",
-                                Some(serde_json::json!({"error": e.to_string()})),
-                            )),
-                        ),
-                    }
-                }
-                Some(Err(error_code)) => (
-                    StatusCode::OK,
-                    Json(error(req.id, error_code, "task not cancelable", None)),
-                ),
-                None => (
+        Ok(p) => match state.cancel_for(&p.id, auth.as_ref()).await {
+            Ok(task) => match serde_json::to_value(task) {
+                Ok(val) => (StatusCode::OK, Json(success(req.id, val))),
+                Err(e) => (
                     StatusCode::OK,
                     Json(error(
                         req.id,
-                        errors::TASK_NOT_FOUND,
-                        "task not found",
-                        None,
+                        errors::INTERNAL_ERROR,
+                        "serialization failed",
+                        Some(serde_json::json!({"error": e.to_string()})),
                     )),
                 ),
-            }
-        }
+            },
+            Err(errors::TASK_NOT_FOUND) => (
+                StatusCode::OK,
+                Json(error(
+                    req.id,
+                    errors::TASK_NOT_FOUND,
+                    "task not found",
+                    None,
+                )),
+            ),
+            Err(error_code) => (
+                StatusCode::OK,
+                Json(error(req.id, error_code, "task not cancelable", None)),
+            ),
+        },
         Err(err) => (
             StatusCode::OK,
             Json(error(
@@ -1323,6 +1538,7 @@ async fn handle_tasks_cancel(
 async fn handle_tasks_list(
     state: AppState,
     req: JsonRpcRequest,
+    auth: Option<AuthContext>,
 ) -> (StatusCode, Json<JsonRpcResponse>) {
     let params: Result<ListTasksRequest, _> =
         serde_json::from_value(req.params.unwrap_or_default());
@@ -1337,7 +1553,10 @@ async fn handle_tasks_list(
                 );
             }
 
-            let response = state.task_store.list_filtered(&p).await;
+            let response = state
+                .task_store
+                .list_filtered_for(&p, auth.as_ref().map(|a| a.user_id.as_str()))
+                .await;
             match serde_json::to_value(response) {
                 Ok(val) => (StatusCode::OK, Json(success(req.id, val))),
                 Err(e) => (
@@ -1367,7 +1586,11 @@ async fn handle_tasks_list(
 ///
 /// Reconnects to an existing task's event stream. Each SSE event's `data:` is
 /// a JSON-RPC response envelope wrapping the result, same as `message/stream`.
-async fn handle_tasks_resubscribe(state: AppState, req: JsonRpcRequest) -> Response {
+async fn handle_tasks_resubscribe(
+    state: AppState,
+    req: JsonRpcRequest,
+    auth: Option<AuthContext>,
+) -> Response {
     let req_id = req.id.clone();
 
     let params: Result<SubscribeToTaskRequest, _> =
@@ -1385,8 +1608,10 @@ async fn handle_tasks_resubscribe(state: AppState, req: JsonRpcRequest) -> Respo
         }
     };
 
-    // Verify the task exists
-    let task = match state.task_store.get_flexible(&params.id).await {
+    // Verify the task exists (and is the caller's). Subscribe first so no
+    // event between the snapshot and the subscription is lost.
+    let mut rx = state.subscribe_events();
+    let task = match state.find_task(&params.id, auth.as_ref()).await {
         Some(t) => t,
         None => {
             return sse_error_response(error(
@@ -1410,7 +1635,6 @@ async fn handle_tasks_resubscribe(state: AppState, req: JsonRpcRequest) -> Respo
     }
 
     let target_task_id = task.id.clone();
-    let mut rx = state.subscribe_events();
     let task_store = state.task_store.clone();
 
     let wrap = move |value: serde_json::Value| -> String {
@@ -1521,6 +1745,7 @@ async fn handle_get_extended_agent_card(
 async fn handle_push_config_create(
     state: AppState,
     req: JsonRpcRequest,
+    auth: Option<AuthContext>,
 ) -> (StatusCode, Json<JsonRpcResponse>) {
     if !state.push_notifications_enabled() {
         return (
@@ -1538,19 +1763,16 @@ async fn handle_push_config_create(
         serde_json::from_value(req.params.unwrap_or_default());
 
     match params {
+        Ok(p) if state.find_task(&p.task_id, auth.as_ref()).await.is_none() => (
+            StatusCode::OK,
+            Json(error(
+                req.id,
+                errors::TASK_NOT_FOUND,
+                "task not found",
+                None,
+            )),
+        ),
         Ok(p) => {
-            if state.task_store.get_flexible(&p.task_id).await.is_none() {
-                return (
-                    StatusCode::OK,
-                    Json(error(
-                        req.id,
-                        errors::TASK_NOT_FOUND,
-                        "task not found",
-                        None,
-                    )),
-                );
-            }
-
             let push_config = a2a_rs_core::PushNotificationConfig {
                 id: Some(p.config_id.clone()),
                 url: p.url.clone(),
@@ -1606,6 +1828,7 @@ async fn handle_push_config_create(
 async fn handle_push_config_get(
     state: AppState,
     req: JsonRpcRequest,
+    auth: Option<AuthContext>,
 ) -> (StatusCode, Json<JsonRpcResponse>) {
     if !state.push_notifications_enabled() {
         return (
@@ -1623,6 +1846,15 @@ async fn handle_push_config_get(
         serde_json::from_value(req.params.unwrap_or_default());
 
     match params {
+        Ok(p) if state.find_task(&p.task_id, auth.as_ref()).await.is_none() => (
+            StatusCode::OK,
+            Json(error(
+                req.id,
+                errors::TASK_NOT_FOUND,
+                "task not found",
+                None,
+            )),
+        ),
         Ok(p) => match state.webhook_store.get(&p.task_id, &p.id).await {
             Some(config) => (
                 StatusCode::OK,
@@ -1659,6 +1891,7 @@ async fn handle_push_config_get(
 async fn handle_push_config_list(
     state: AppState,
     req: JsonRpcRequest,
+    auth: Option<AuthContext>,
 ) -> (StatusCode, Json<JsonRpcResponse>) {
     if !state.push_notifications_enabled() {
         return (
@@ -1676,6 +1909,15 @@ async fn handle_push_config_list(
         serde_json::from_value(req.params.unwrap_or_default());
 
     match params {
+        Ok(p) if state.find_task(&p.task_id, auth.as_ref()).await.is_none() => (
+            StatusCode::OK,
+            Json(error(
+                req.id,
+                errors::TASK_NOT_FOUND,
+                "task not found",
+                None,
+            )),
+        ),
         Ok(p) => {
             let configs = state.webhook_store.list(&p.task_id).await;
 
@@ -1715,6 +1957,7 @@ async fn handle_push_config_list(
 async fn handle_push_config_delete(
     state: AppState,
     req: JsonRpcRequest,
+    auth: Option<AuthContext>,
 ) -> (StatusCode, Json<JsonRpcResponse>) {
     if !state.push_notifications_enabled() {
         return (
@@ -1732,6 +1975,15 @@ async fn handle_push_config_delete(
         serde_json::from_value(req.params.unwrap_or_default());
 
     match params {
+        Ok(p) if state.find_task(&p.task_id, auth.as_ref()).await.is_none() => (
+            StatusCode::OK,
+            Json(error(
+                req.id,
+                errors::TASK_NOT_FOUND,
+                "task not found",
+                None,
+            )),
+        ),
         Ok(p) => {
             if state.webhook_store.delete(&p.task_id, &p.id).await {
                 (StatusCode::OK, Json(success(req.id, serde_json::json!({}))))

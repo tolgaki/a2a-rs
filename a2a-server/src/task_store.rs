@@ -8,9 +8,16 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 /// Thread-safe in-memory task store
+///
+/// Tasks can have an **owner** (the authenticated `user_id` that created
+/// them). A task with an owner is visible only to that user through the
+/// `*_for` methods, which the server uses for every request; tasks without
+/// an owner (no authentication configured) are visible to everyone, as
+/// before.
 #[derive(Clone)]
 pub struct TaskStore {
     tasks: Arc<RwLock<HashMap<String, Task>>>,
+    owners: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl Default for TaskStore {
@@ -24,7 +31,71 @@ impl TaskStore {
     pub fn new() -> Self {
         Self {
             tasks: Arc::new(RwLock::new(HashMap::new())),
+            owners: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Record `owner` as the owner of task `id` (first owner wins: an
+    /// existing owner is never replaced).
+    pub async fn set_owner(&self, id: &str, owner: &str) {
+        self.owners
+            .write()
+            .await
+            .entry(id.to_string())
+            .or_insert_with(|| owner.to_string());
+    }
+
+    /// The owner of task `id`, if one was recorded.
+    pub async fn owner(&self, id: &str) -> Option<String> {
+        self.owners.read().await.get(id).cloned()
+    }
+
+    /// May `user` see task `id`? Tasks without an owner are visible to
+    /// everyone; owned tasks only to their owner.
+    pub async fn is_visible_to(&self, id: &str, user: Option<&str>) -> bool {
+        match self.owners.read().await.get(id) {
+            None => true,
+            Some(owner) => user == Some(owner.as_str()),
+        }
+    }
+
+    /// Insert `task` unless the stored copy is already in a terminal state
+    /// (a handler may have finished the task before the server stores the
+    /// handler's first answer). Returns `true` if the task was written.
+    pub async fn insert_unless_terminal(&self, task: Task) -> bool {
+        let mut guard = self.tasks.write().await;
+        if guard
+            .get(&task.id)
+            .is_some_and(|t| t.status.state.is_terminal())
+        {
+            return false;
+        }
+        guard.insert(task.id.clone(), task);
+        true
+    }
+
+    /// [`TaskStore::get_flexible`], returning only a task `user` may see.
+    pub async fn get_for(&self, id: &str, user: Option<&str>) -> Option<Task> {
+        let task = self.get_flexible(id).await?;
+        if self.is_visible_to(&task.id, user).await {
+            Some(task)
+        } else {
+            None
+        }
+    }
+
+    /// [`TaskStore::list_filtered`], restricted to tasks `user` may see.
+    pub async fn list_filtered_for(
+        &self,
+        params: &ListTasksRequest,
+        user: Option<&str>,
+    ) -> TaskListResponse {
+        let owners = self.owners.read().await.clone();
+        self.list_filtered_where(params, |t| match owners.get(&t.id) {
+            None => true,
+            Some(owner) => user == Some(owner.as_str()),
+        })
+        .await
     }
 
     /// Insert or update a task
@@ -120,6 +191,7 @@ impl TaskStore {
 
     /// Remove a task
     pub async fn remove(&self, id: &str) -> Option<Task> {
+        self.owners.write().await.remove(id);
         self.tasks.write().await.remove(id)
     }
 
@@ -153,11 +225,20 @@ impl TaskStore {
     /// Callers should call [`validate_list_params`] first and return `-32602`
     /// on failure. This method assumes valid parameters.
     pub async fn list_filtered(&self, params: &ListTasksRequest) -> TaskListResponse {
+        self.list_filtered_where(params, |_| true).await
+    }
+
+    async fn list_filtered_where(
+        &self,
+        params: &ListTasksRequest,
+        visible: impl Fn(&Task) -> bool,
+    ) -> TaskListResponse {
         let guard = self.tasks.read().await;
 
         // Apply filters
         let mut filtered: Vec<_> = guard
             .values()
+            .filter(|task| visible(task))
             .filter(|task| {
                 // Filter by context_id
                 if let Some(ref ctx) = params.context_id {
@@ -285,6 +366,48 @@ mod tests {
             artifacts: None,
             metadata: None,
         }
+    }
+
+    #[tokio::test]
+    async fn test_owner_visibility() {
+        let store = TaskStore::new();
+        store.insert(make_task("a")).await;
+        store.insert(make_task("b")).await;
+        store.set_owner("a", "alice").await;
+        store.set_owner("a", "mallory").await; // first owner wins
+        assert_eq!(store.owner("a").await.as_deref(), Some("alice"));
+        assert!(store.get_for("a", Some("alice")).await.is_some());
+        assert!(store.get_for("a", Some("bob")).await.is_none());
+        assert!(store.get_for("a", None).await.is_none());
+        assert!(store.get_for("b", None).await.is_some());
+        let params = ListTasksRequest::default();
+        let ids = |r: TaskListResponse| {
+            let mut v: Vec<_> = r.tasks.into_iter().map(|t| t.id).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            ids(store.list_filtered_for(&params, Some("alice")).await),
+            ["a", "b"]
+        );
+        assert_eq!(
+            ids(store.list_filtered_for(&params, Some("bob")).await),
+            ["b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_insert_unless_terminal() {
+        let store = TaskStore::new();
+        let mut done = make_task("t");
+        done.status.state = TaskState::Completed;
+        store.insert(done).await;
+        assert!(!store.insert_unless_terminal(make_task("t")).await);
+        assert_eq!(
+            store.get("t").await.unwrap().status.state,
+            TaskState::Completed
+        );
+        assert!(store.insert_unless_terminal(make_task("u")).await);
     }
 
     #[tokio::test]

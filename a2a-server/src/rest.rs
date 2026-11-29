@@ -19,7 +19,7 @@
 use std::convert::Infallible;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -154,10 +154,10 @@ fn apply_history_length(task: &mut a2a_rs_core::Task, history_length: Option<i32
 pub(crate) async fn try_rest_dispatch(
     state: &AppState,
     method: &axum::http::Method,
-    headers: &HeaderMap,
     uri: &axum::http::Uri,
     body: &axum::body::Bytes,
     rest_prefix: &str,
+    auth: Option<AuthContext>,
 ) -> Option<Response> {
     let path = uri.path();
     let sub = path.strip_prefix(rest_prefix)?;
@@ -175,7 +175,7 @@ pub(crate) async fn try_rest_dispatch(
                 )
             }
         };
-        return Some(rest_send_message(State(state.clone()), headers.clone(), Json(params)).await);
+        return Some(rest_send_message(State(state.clone()), auth, Json(params)).await);
     }
 
     // POST /message:stream
@@ -189,9 +189,7 @@ pub(crate) async fn try_rest_dispatch(
                 )
             }
         };
-        return Some(
-            rest_send_streaming_message(State(state.clone()), headers.clone(), Json(params)).await,
-        );
+        return Some(rest_send_streaming_message(State(state.clone()), auth, Json(params)).await);
     }
 
     // GET /tasks (list)
@@ -220,7 +218,7 @@ pub(crate) async fn try_rest_dispatch(
             }
         }
         return Some(
-            rest_list_tasks(State(state.clone()), Query(query))
+            rest_list_tasks(State(state.clone()), auth, Query(query))
                 .await
                 .into_response(),
         );
@@ -228,7 +226,7 @@ pub(crate) async fn try_rest_dispatch(
 
     // GET /extendedAgentCard
     if *method == Method::GET && sub == "/extendedAgentCard" {
-        return Some(rest_get_extended_agent_card(State(state.clone()), headers.clone()).await);
+        return Some(rest_get_extended_agent_card(State(state.clone()), auth).await);
     }
 
     // /tasks/{...} paths
@@ -240,6 +238,9 @@ pub(crate) async fn try_rest_dispatch(
         let after = &tasks_rest[push_idx + "/pushNotificationConfigs".len()..];
         let config_id = after.strip_prefix('/').unwrap_or("").to_string();
 
+        if state.find_task(&task_id, auth.as_ref()).await.is_none() {
+            return Some(aip_error(StatusCode::NOT_FOUND, "task not found").into_response());
+        }
         return Some(match (method.as_str(), config_id.is_empty()) {
             ("POST", true) => {
                 rest_create_push_config(
@@ -264,7 +265,9 @@ pub(crate) async fn try_rest_dispatch(
     if *method == Method::POST {
         if let Some(id) = tasks_rest.strip_suffix(":cancel") {
             if !id.is_empty() && !id.contains('/') {
-                return Some(rest_cancel_task(State(state.clone()), Path(id.to_string())).await);
+                return Some(
+                    rest_cancel_task(State(state.clone()), auth, Path(id.to_string())).await,
+                );
             }
         }
     }
@@ -274,7 +277,7 @@ pub(crate) async fn try_rest_dispatch(
         if let Some(id) = tasks_rest.strip_suffix(":subscribe") {
             if !id.is_empty() && !id.contains('/') {
                 return Some(
-                    rest_subscribe_to_task(State(state.clone()), Path(id.to_string())).await,
+                    rest_subscribe_to_task(State(state.clone()), auth, Path(id.to_string())).await,
                 );
             }
         }
@@ -293,6 +296,7 @@ pub(crate) async fn try_rest_dispatch(
         return Some(
             rest_get_task(
                 State(state.clone()),
+                auth,
                 Path(tasks_rest.to_string()),
                 Query(query),
             )
@@ -323,23 +327,13 @@ struct ListTasksQuery {
     include_artifacts: Option<bool>,
 }
 
-// ── Auth helper ───────────────────────────────────────────────────────────
-
-fn extract_auth(state: &AppState, headers: &HeaderMap) -> Option<AuthContext> {
-    state
-        .auth_extractor_ref()
-        .and_then(|extractor| extractor(headers))
-}
-
 // ── Handlers ──────────────────────────────────────────────────────────────
 
 async fn rest_send_message(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    auth: Option<AuthContext>,
     Json(params): Json<SendMessageRequest>,
 ) -> Response {
-    let auth = extract_auth(&state, &headers);
-
     if params.message.parts.is_empty() {
         return aip_error(StatusCode::BAD_REQUEST, "message parts must not be empty")
             .into_response();
@@ -350,7 +344,7 @@ async fn rest_send_message(
 
     // Validate taskId references
     if let Some(ref tid) = continue_task_id {
-        match state.task_store().get_flexible(tid).await {
+        match state.find_task(tid, auth.as_ref()).await {
             Some(task) if task.status.state.is_terminal() => {
                 return aip_error(
                     StatusCode::BAD_REQUEST,
@@ -365,19 +359,21 @@ async fn rest_send_message(
         }
     }
 
+    let ctx = state.request_context(false, &params, auth.as_ref());
+    let owner = auth.clone();
     match state
         .handler_ref()
-        .handle_message(params.message, auth)
+        .handle_message_with_context(params.message, auth, ctx)
         .await
     {
         Ok(response) => match response {
             SendMessageResponse::Task(mut task) => {
                 if let Some(ref tid) = continue_task_id {
-                    if state.task_store().get_flexible(tid).await.is_some() {
-                        task.id = tid.clone();
+                    if let Some(existing) = state.find_task(tid, owner.as_ref()).await {
+                        task.id = existing.id;
                     }
                 }
-                state.task_store().insert(task.clone()).await;
+                state.record_task(&task, owner.as_ref()).await;
                 state.broadcast_event(StreamResponse::Task(task.clone()));
 
                 if !task.status.state.is_terminal() {
@@ -441,11 +437,9 @@ async fn rest_send_message(
 
 async fn rest_send_streaming_message(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    auth: Option<AuthContext>,
     Json(params): Json<SendMessageRequest>,
 ) -> Response {
-    let auth = extract_auth(&state, &headers);
-
     if !state.agent_card().capabilities.streaming.unwrap_or(false) {
         return aip_error(
             StatusCode::BAD_REQUEST,
@@ -456,9 +450,13 @@ async fn rest_send_streaming_message(
 
     let continue_task_id = params.message.task_id.clone();
 
+    // Subscribe before calling the handler so no event is lost.
+    let mut rx = state.subscribe_events();
+    let ctx = state.request_context(true, &params, auth.as_ref());
+    let owner = auth.clone();
     let response = match state
         .handler_ref()
-        .handle_message(params.message, auth)
+        .handle_message_with_context(params.message, auth, ctx)
         .await
     {
         Ok(r) => r,
@@ -482,15 +480,13 @@ async fn rest_send_streaming_message(
     };
 
     if let Some(ref tid) = continue_task_id {
-        if state.task_store().get_flexible(tid).await.is_some() {
-            task.id = tid.clone();
+        if let Some(existing) = state.find_task(tid, owner.as_ref()).await {
+            task.id = existing.id;
         }
     }
 
     let task_id = task.id.clone();
-    state.task_store().insert(task.clone()).await;
-
-    let mut rx = state.subscribe_events();
+    state.record_task(&task, owner.as_ref()).await;
     state.broadcast_event(StreamResponse::Task(task.clone()));
 
     let task_store = state.task_store().clone();
@@ -498,6 +494,9 @@ async fn rest_send_streaming_message(
 
     let stream = async_stream::stream! {
         let initial_is_terminal = task.status.state.is_terminal();
+        // The server broadcasts this same snapshot to other subscribers
+        // right after storing it; skip that echo here, it was just sent.
+        let mut echo = Some(task.clone());
 
         if let Ok(val) = serde_json::to_value(StreamingMessageResult::Task(task)) {
             let body = serde_json::to_string(&val).unwrap_or_default();
@@ -512,6 +511,10 @@ async fn rest_send_streaming_message(
             match rx.recv().await {
                 Ok(event) => {
                     let matches = match &event {
+                        StreamResponse::Task(t) if echo.as_ref() == Some(t) => {
+                            echo = None;
+                            false
+                        }
                         StreamResponse::Task(t) => t.id == target_task_id,
                         StreamResponse::StatusUpdate(e) => e.task_id == target_task_id,
                         StreamResponse::ArtifactUpdate(e) => e.task_id == target_task_id,
@@ -559,10 +562,11 @@ async fn rest_send_streaming_message(
 
 async fn rest_get_task(
     State(state): State<AppState>,
+    auth: Option<AuthContext>,
     Path(id): Path<String>,
     Query(query): Query<GetTaskQuery>,
 ) -> Response {
-    match state.task_store().get_flexible(&id).await {
+    match state.find_task(&id, auth.as_ref()).await {
         Some(mut task) => {
             apply_history_length(&mut task, query.history_length);
             match serde_json::to_value(task) {
@@ -580,6 +584,7 @@ async fn rest_get_task(
 
 async fn rest_list_tasks(
     State(state): State<AppState>,
+    auth: Option<AuthContext>,
     Query(query): Query<ListTasksQuery>,
 ) -> Response {
     let params = ListTasksRequest {
@@ -605,7 +610,10 @@ async fn rest_list_tasks(
         return aip_error(StatusCode::BAD_REQUEST, msg).into_response();
     }
 
-    let response = state.task_store().list_filtered(&params).await;
+    let response = state
+        .task_store()
+        .list_filtered_for(&params, auth.as_ref().map(|a| a.user_id.as_str()))
+        .await;
     match serde_json::to_value(response) {
         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err(e) => aip_error(
@@ -616,47 +624,35 @@ async fn rest_list_tasks(
     }
 }
 
-async fn rest_cancel_task(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let result = state
-        .task_store()
-        .update_flexible(&id, |task| {
-            if task.status.state.is_terminal() {
-                return Err(errors::TASK_NOT_CANCELABLE);
-            }
-            task.status.state = TaskState::Canceled;
-            task.status.timestamp = Some(now_iso8601());
-            Ok(())
-        })
-        .await;
-
-    match result {
-        Some(Ok(task)) => {
-            if let Err(e) = state.handler_ref().cancel_task(&task.id).await {
-                tracing::warn!("Handler cancel_task failed: {}", e);
-            }
-            state.broadcast_event(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                kind: "status-update".to_string(),
-                task_id: task.id.clone(),
-                context_id: task.context_id.clone(),
-                status: task.status.clone(),
-                metadata: None,
-            }));
-            match serde_json::to_value(task) {
-                Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-                Err(e) => aip_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("serialization failed: {e}"),
-                )
-                .into_response(),
-            }
+async fn rest_cancel_task(
+    State(state): State<AppState>,
+    auth: Option<AuthContext>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.cancel_for(&id, auth.as_ref()).await {
+        Ok(task) => match serde_json::to_value(task) {
+            Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+            Err(e) => aip_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("serialization failed: {e}"),
+            )
+            .into_response(),
+        },
+        Err(errors::TASK_NOT_FOUND) => {
+            aip_error(StatusCode::NOT_FOUND, "task not found").into_response()
         }
-        Some(Err(_)) => aip_error(StatusCode::CONFLICT, "task not cancelable").into_response(),
-        None => aip_error(StatusCode::NOT_FOUND, "task not found").into_response(),
+        Err(_) => aip_error(StatusCode::CONFLICT, "task not cancelable").into_response(),
     }
 }
 
-async fn rest_subscribe_to_task(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let task = match state.task_store().get_flexible(&id).await {
+async fn rest_subscribe_to_task(
+    State(state): State<AppState>,
+    auth: Option<AuthContext>,
+    Path(id): Path<String>,
+) -> Response {
+    // Subscribe before taking the snapshot so no event is lost.
+    let mut rx = state.subscribe_events();
+    let task = match state.find_task(&id, auth.as_ref()).await {
         Some(t) => t,
         None => return aip_error(StatusCode::NOT_FOUND, "task not found").into_response(),
     };
@@ -670,7 +666,6 @@ async fn rest_subscribe_to_task(State(state): State<AppState>, Path(id): Path<St
     }
 
     let target_task_id = task.id.clone();
-    let mut rx = state.subscribe_events();
     let task_store = state.task_store().clone();
 
     let stream = async_stream::stream! {
@@ -730,11 +725,9 @@ async fn rest_subscribe_to_task(State(state): State<AppState>, Path(id): Path<St
 
 async fn rest_get_extended_agent_card(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    auth: Option<AuthContext>,
 ) -> Response {
-    let auth = extract_auth(&state, &headers);
-    let has_auth_config =
-        !state.agent_card().security_schemes.is_empty() || state.auth_extractor_ref().is_some();
+    let has_auth_config = !state.agent_card().security_schemes.is_empty() || state.has_auth();
 
     let auth = match auth {
         Some(a) => a,

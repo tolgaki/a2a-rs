@@ -62,11 +62,14 @@ mod webhook_store;
 
 // Re-export handler types
 pub use handler::{
-    AuthContext, BoxedHandler, EchoHandler, HandlerError, HandlerResult, MessageHandler,
+    AuthContext, AuthRejection, BoxedHandler, EchoHandler, HandlerError, HandlerResult,
+    MessageHandler, RequestContext,
 };
 
 // Re-export server types
-pub use server::{run_echo_server, run_server, A2aServer, AppState, AuthExtractor, ServerConfig};
+pub use server::{
+    run_echo_server, run_server, A2aServer, AppState, AuthExtractor, AuthValidator, ServerConfig,
+};
 
 // Re-export task store
 pub use task_store::TaskStore;

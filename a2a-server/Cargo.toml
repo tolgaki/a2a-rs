@@ -15,8 +15,19 @@ categories = ["web-programming", "network-programming"]
 name = "a2a_rs_server"
 path = "src/lib.rs"
 
+[features]
+default = ["native-tls"]
+# reqwest's default features: TLS through the platform library (OpenSSL on
+# Linux), HTTP/2 and charset decoding. The behaviour of every release
+# before 1.1.0.
+native-tls = ["reqwest/default"]
+# Pure-Rust TLS (rustls with the ring provider and the webpki roots), for
+# builds without OpenSSL: use `default-features = false, features =
+# ["rustls-tls"]`.
+rustls-tls = ["reqwest/rustls-tls"]
+
 [dependencies]
-a2a-rs-core = { version = "1.0.26", path = "../a2a-core" }
+a2a-rs-core = { version = "1.1.0", path = "../a2a-core" }
 anyhow.workspace = true
 axum.workspace = true
 reqwest.workspace = true
