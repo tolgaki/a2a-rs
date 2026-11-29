@@ -57,3 +57,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --no-deps
+
+  no-std:
+    name: a2a-rs-core without std
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-none
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p a2a-rs-core --no-default-features --target aarch64-unknown-none
+      - run: cargo test -p a2a-rs-core --no-default-features

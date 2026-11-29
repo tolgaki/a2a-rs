@@ -1,11 +1,51 @@
 //! Core data structures for A2A RC 1.0 JSON-RPC over HTTP.
 //! Provides shared types for server/client plus minimal helpers for JSON-RPC envelopes and error codes.
 //! Aligned with the authoritative proto definition (specification/a2a.proto).
+//!
+//! # `no_std`
+//!
+//! The types build without the standard library (with `alloc`) when the
+//! default `std` feature is turned off:
+//!
+//! ```toml
+//! a2a-rs-core = { version = "1.2", default-features = false }
+//! ```
+//!
+//! Without `std`, [`Map`] is a `BTreeMap` instead of a `HashMap` (as
+//! `serde_json::Map` changes with its `preserve_order` feature), and the
+//! helpers that need a clock or a random source ([`new_message`],
+//! [`completed_task_with_text`], [`now_iso8601`]) are left out: the
+//! embedder mints its own ids and timestamps. The wire format is the same.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+#[allow(unused_imports)]
+use alloc::{
+    borrow::ToOwned,
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 use serde::{Deserialize, Serialize};
 pub mod compat;
 
-use std::collections::HashMap;
+/// The map type of the protocol's string-keyed maps (security schemes,
+/// OAuth scopes, security requirements): `std::collections::HashMap` with
+/// the `std` feature (the default), `alloc::collections::BTreeMap`
+/// without it.
+#[cfg(feature = "std")]
+pub type Map<K, V> = std::collections::HashMap<K, V>;
+/// The map type of the protocol's string-keyed maps (security schemes,
+/// OAuth scopes, security requirements): `std::collections::HashMap` with
+/// the `std` feature (the default), `alloc::collections::BTreeMap`
+/// without it.
+#[cfg(not(feature = "std"))]
+pub type Map<K, V> = alloc::collections::BTreeMap<K, V>;
 
 /// Deserialize a field that may be null, missing, or an array as Vec<T>.
 /// Handles the common case where servers send `"field": null` instead of omitting it.
@@ -17,14 +57,13 @@ where
     Option::<Vec<T>>::deserialize(deserializer).map(|v| v.unwrap_or_default())
 }
 
-/// Deserialize a field that may be null, missing, or a map as HashMap<K, V>.
-fn nullable_map<'de, D, K, V>(deserializer: D) -> Result<HashMap<K, V>, D::Error>
+/// Deserialize a field that may be null, missing, or a map as a [`Map`].
+fn nullable_map<'de, D, M>(deserializer: D) -> Result<M, D::Error>
 where
     D: serde::Deserializer<'de>,
-    K: Deserialize<'de> + std::cmp::Eq + std::hash::Hash,
-    V: Deserialize<'de>,
+    M: Deserialize<'de> + Default,
 {
-    Option::<HashMap<K, V>>::deserialize(deserializer).map(|v| v.unwrap_or_default())
+    Option::<M>::deserialize(deserializer).map(|v| v.unwrap_or_default())
 }
 use uuid::Uuid;
 
@@ -94,7 +133,7 @@ pub struct AgentCard {
     pub capabilities: AgentCapabilities,
     /// Named authentication schemes (map from scheme name to scheme)
     #[serde(default, deserialize_with = "nullable_map")]
-    pub security_schemes: HashMap<String, SecurityScheme>,
+    pub security_schemes: Map<String, SecurityScheme>,
     /// Required auth per operation
     #[serde(default, deserialize_with = "nullable_vec")]
     pub security_requirements: Vec<SecurityRequirement>,
@@ -242,7 +281,7 @@ pub struct AuthorizationCodeOAuthFlow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_url: Option<String>,
     #[serde(default)]
-    pub scopes: HashMap<String, String>,
+    pub scopes: Map<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pkce_required: Option<bool>,
 }
@@ -254,7 +293,7 @@ pub struct ClientCredentialsOAuthFlow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_url: Option<String>,
     #[serde(default)]
-    pub scopes: HashMap<String, String>,
+    pub scopes: Map<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -264,7 +303,7 @@ pub struct ImplicitOAuthFlow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_url: Option<String>,
     #[serde(default)]
-    pub scopes: HashMap<String, String>,
+    pub scopes: Map<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -274,7 +313,7 @@ pub struct PasswordOAuthFlow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_url: Option<String>,
     #[serde(default)]
-    pub scopes: HashMap<String, String>,
+    pub scopes: Map<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -285,7 +324,7 @@ pub struct DeviceCodeOAuthFlow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_url: Option<String>,
     #[serde(default)]
-    pub scopes: HashMap<String, String>,
+    pub scopes: Map<String, String>,
 }
 
 /// Helper struct for lists of strings in security requirements
@@ -302,7 +341,7 @@ pub struct StringList {
 pub struct SecurityRequirement {
     /// Map from scheme name to required scopes
     #[serde(default)]
-    pub schemes: HashMap<String, StringList>,
+    pub schemes: Map<String, StringList>,
 }
 
 /// Cryptographic signature for Agent Card verification (JWS)
@@ -1368,6 +1407,7 @@ pub enum StreamingMessageResult {
 // ---------- Helper functions ----------
 
 /// Create a new message with text content
+#[cfg(feature = "std")]
 pub fn new_message(role: Role, text: &str, context_id: Option<String>) -> Message {
     Message {
         kind: "message".to_string(),
@@ -1383,6 +1423,7 @@ pub fn new_message(role: Role, text: &str, context_id: Option<String>) -> Messag
 }
 
 /// Create a completed task with text response
+#[cfg(feature = "std")]
 pub fn completed_task_with_text(user_message: Message, reply_text: &str) -> Task {
     let context_id = user_message
         .context_id
@@ -1410,6 +1451,7 @@ pub fn completed_task_with_text(user_message: Message, reply_text: &str) -> Task
 ///
 /// The A2A spec requires timestamps to use the `Z` suffix rather than
 /// `+00:00`.
+#[cfg(feature = "std")]
 pub fn now_iso8601() -> String {
     chrono::Utc::now()
         .format("%Y-%m-%dT%H:%M:%S%.fZ")
@@ -1471,6 +1513,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "std")]
     fn message_serialization() {
         let msg = new_message(Role::User, "hello", Some("ctx-123".to_string()));
         let json = serde_json::to_string(&msg).unwrap();
@@ -1486,6 +1529,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "std")]
     fn task_serialization() {
         let user_msg = new_message(Role::User, "test", None);
         let task = completed_task_with_text(user_msg, "response");
@@ -1642,7 +1686,7 @@ mod tests {
             documentation_url: None,
             capabilities: AgentCapabilities::default(),
             security_schemes: {
-                let mut m = HashMap::new();
+                let mut m = Map::new();
                 m.insert(
                     "apiKey".to_string(),
                     SecurityScheme::ApiKeySecurityScheme(ApiKeySecurityScheme {
@@ -1675,9 +1719,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "std")]
     fn validate_task_id_helper() {
         let valid_uuid = Uuid::new_v4().to_string();
         assert!(validate_task_id(&valid_uuid));
+        assert!(!validate_task_id("not-a-uuid"));
+    }
+
+    #[test]
+    fn null_maps_and_lists_read_as_empty() {
+        let card: AgentCard = serde_json::from_str(
+            r#"{"name":"a","description":"b","version":"1.0","securitySchemes":null,"skills":null}"#,
+        )
+        .unwrap();
+        assert!(card.security_schemes.is_empty() && card.skills.is_empty());
+        assert!(validate_task_id("6f1c2d3e-4b5a-4c6d-8e7f-0123456789ab"));
         assert!(!validate_task_id("not-a-uuid"));
     }
 

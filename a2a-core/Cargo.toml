@@ -15,8 +15,23 @@ categories = ["data-structures", "encoding"]
 name = "a2a_rs_core"
 path = "src/lib.rs"
 
+[features]
+default = ["std"]
+# The standard library. Without it the crate is `no_std` + `alloc`: the
+# same types and wire format, `Map` is a `BTreeMap`, and the helpers that
+# need a clock or a random source (`new_message`,
+# `completed_task_with_text`, `now_iso8601`) are left out.
+std = [
+    "serde/std",
+    "serde_json/std",
+    "chrono/std",
+    "chrono/clock",
+    "uuid/std",
+    "uuid/v4",
+]
+
 [dependencies]
-serde.workspace = true
-serde_json.workspace = true
-uuid.workspace = true
-chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+uuid = { version = "1", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["alloc", "serde"] }

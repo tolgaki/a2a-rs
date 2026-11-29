@@ -306,10 +306,26 @@ Roles use proto-prefix style: `"ROLE_USER"`, `"ROLE_AGENT"`.
 Task states use proto-prefix style: `"TASK_STATE_WORKING"`, `"TASK_STATE_COMPLETED"`, etc.
 Timestamps use ISO 8601 with Z suffix: `"2024-01-01T00:00:00.000Z"`.
 
+## `no_std`
+
+`a2a-rs-core` builds without the standard library (`no_std` + `alloc`), for
+embedded systems and kernels that speak A2A with their own HTTP stack:
+
+```toml
+[dependencies]
+a2a-rs-core = { version = "1.2", default-features = false }
+```
+
+The types and the wire format are the same. Without the default `std`
+feature, `a2a_rs_core::Map` (the type of `securitySchemes`, OAuth scopes and
+security requirements) is a `BTreeMap` instead of a `HashMap`, and the
+helpers that need a clock or a random source (`new_message`,
+`completed_task_with_text`, `now_iso8601`) are left out.
+
 ## Requirements
 
 - Rust 1.75+
-- Tokio async runtime
+- Tokio async runtime (server and client)
 
 ## License
 

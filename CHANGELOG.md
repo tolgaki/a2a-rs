@@ -18,6 +18,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.2.0] - 2026-11-29
+
+`a2a-rs-core` without the standard library. Everything is additive: with
+the default features every crate compiles and behaves as before.
+
+### Added
+
+#### a2a-rs-core
+- **`no_std` + `alloc`.** A new default feature, `std`. With
+  `default-features = false` the crate builds for targets without the
+  standard library (checked in CI on `aarch64-unknown-none`), with the same
+  types and wire format.
+- `a2a_rs_core::Map<K, V>`: the type of the protocol's string-keyed maps
+  (`AgentCard::security_schemes`, the OAuth flows' `scopes`,
+  `SecurityRequirement::schemes`). It is `std::collections::HashMap` with
+  `std` (so the fields have exactly the type they had) and
+  `alloc::collections::BTreeMap` without it.
+
+### Changed
+
+#### a2a-rs-core
+- Without `std`, `new_message`, `completed_task_with_text` and
+  `now_iso8601` are not available (they need a random source or a clock);
+  the embedder mints its own ids and timestamps. With `std` nothing
+  changes.
+- `serde`, `serde_json`, `uuid` and `chrono` are used with
+  `default-features = false`; the `std` feature turns their standard
+  library (and `uuid`'s `v4`, `chrono`'s `clock`) back on.
+
+---
+
 ## [1.1.0] - 2026-11-29
 
 Features for embedding the server and client in a larger application.

@@ -5,6 +5,8 @@
 //! only remaining conversion needed is structural: wrapping v0.3's internally-tagged
 //! results into v1.0's externally-tagged format.
 
+#[allow(unused_imports)]
+use alloc::string::ToString;
 use serde_json::Value;
 
 /// Strip `kind` discriminator fields from a v0.3 response value tree.
